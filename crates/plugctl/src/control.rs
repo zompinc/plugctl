@@ -1,0 +1,551 @@
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::{
+    Brand, Config, CredentialSource, Credentials, EnvCredentials, Error, Plug, PlugConfig,
+    PlugInfo, Result, Route, brand_by_name, default_sources,
+};
+
+/// How long `cycle` keeps a plug off when neither the caller nor the config says.
+pub const DEFAULT_OFF: Duration = Duration::from_secs(5);
+
+/// How many times `cycle` tries to switch the plug back on, reconnecting in between.
+const ON_ATTEMPTS: u32 = 4;
+
+type BrandFactory = dyn Fn(&str) -> Result<Arc<dyn Brand>> + Send + Sync;
+
+/// Finds plugs, connects to them and switches them, applying each plug's configured rules.
+pub struct Controller {
+    config: Config,
+    sources: Vec<Box<dyn CredentialSource>>,
+    brands: Box<BrandFactory>,
+}
+
+/// Options for [`Connected::set`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SwitchOptions {
+    /// Switch a protected plug off anyway.
+    pub allow_protected: bool,
+}
+
+/// Options for [`Connected::cycle`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CycleOptions {
+    /// How long to stay off; the plug's `min_off`, or [`DEFAULT_OFF`], when `None`.
+    pub off_for: Option<Duration>,
+    /// Cycle a protected plug anyway.
+    pub allow_protected: bool,
+}
+
+impl Controller {
+    /// A controller over `config`, with the default credential sources and brands.
+    #[must_use]
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            sources: default_sources(),
+            brands: Box::new(brand_by_name),
+        }
+    }
+
+    /// Replaces where logins come from.
+    #[must_use]
+    pub fn with_credential_sources(mut self, sources: Vec<Box<dyn CredentialSource>>) -> Self {
+        self.sources = sources;
+        self
+    }
+
+    /// Replaces how brand names map to implementations, for tests or out-of-tree brands.
+    #[must_use]
+    pub fn with_brands(
+        mut self,
+        brands: impl Fn(&str) -> Result<Arc<dyn Brand>> + Send + Sync + 'static,
+    ) -> Self {
+        self.brands = Box::new(brands);
+        self
+    }
+
+    /// The config this controller works from.
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The login for `brand`, from the first source that has one.
+    ///
+    /// # Errors
+    ///
+    /// When a source fails, or none has a login.
+    pub fn credentials(&self, brand: &str) -> Result<Credentials> {
+        for source in &self.sources {
+            if let Some(c) = source.get(brand)? {
+                tracing::debug!(brand, source = source.name(), "using login");
+                return Ok(c);
+            }
+        }
+        Err(Error::NoCredentials {
+            brand: brand.to_owned(),
+            env_hint: EnvCredentials::hint(brand),
+        })
+    }
+
+    /// Connects to a plug given by config name, MAC, or IP address.
+    ///
+    /// `via` overrides the route: a route name from the config, or else an SSH destination. A
+    /// plug given by IP uses the `kasa` brand, and picks up the rules of whichever configured
+    /// plug turns out to have its MAC.
+    ///
+    /// # Errors
+    ///
+    /// When the plug is unknown, cannot be reached, or is not the device the config expects.
+    pub async fn connect(&self, key: &str, via: Option<&str>) -> Result<Connected> {
+        let via = via.map(|v| self.config.route(v).or_else(|_| Ok::<_, Error>(ssh(v))));
+        if let Some(pc) = self.config.find(key) {
+            let route = match via {
+                Some(r) => r?,
+                None => self.config.route_for(pc)?,
+            };
+            return self.connect_configured(pc, route).await;
+        }
+        let ip: IpAddr = key
+            .parse()
+            .map_err(|_| Error::UnknownPlug(key.to_owned()))?;
+        let route = via.transpose()?.unwrap_or(Route::Direct);
+        let brand = (self.brands)("kasa")?;
+        let mut c = self.connect_at(brand, route, ip, key.to_owned()).await?;
+        c.config = self.config.by_mac(c.info.mac).cloned();
+        if let Some(pc) = &c.config {
+            c.name.clone_from(&pc.name);
+        }
+        Ok(c)
+    }
+
+    async fn connect_configured(&self, pc: &PlugConfig, route: Route) -> Result<Connected> {
+        let brand = (self.brands)(&pc.brand)?;
+        let mut failures = Vec::new();
+        let mut tried = None;
+
+        if let Some(host) = pc.host {
+            tried = Some(host);
+            match self.try_plug(pc, &brand, &route, host).await {
+                Ok(c) => return Ok(c),
+                Err(e) => failures.push(format!("{host}: {e}")),
+            }
+        }
+        match route.lookup(pc.mac, brand.as_ref()).await {
+            Ok(Some(ip)) if Some(ip) == tried => {}
+            Ok(Some(ip)) => match self.try_plug(pc, &brand, &route, ip).await {
+                Ok(c) => return Ok(c),
+                Err(e) => failures.push(format!("{ip}: {e}")),
+            },
+            Ok(None) => failures.push(format!("MAC not found via {}", route.label())),
+            Err(e) => failures.push(e.to_string()),
+        }
+        Err(Error::NotFound {
+            name: pc.name.clone(),
+            mac: pc.mac,
+            reason: failures.join("; "),
+        })
+    }
+
+    async fn try_plug(
+        &self,
+        pc: &PlugConfig,
+        brand: &Arc<dyn Brand>,
+        route: &Route,
+        ip: IpAddr,
+    ) -> Result<Connected> {
+        let mut c = self
+            .connect_at(brand.clone(), route.clone(), ip, pc.name.clone())
+            .await?;
+        // The safety check everything else rests on: never switch a device just because it
+        // answered at the address we expected. DHCP may have given that address to another plug.
+        if c.info.mac != pc.mac {
+            return Err(Error::Device {
+                host: ip.to_string(),
+                message: format!("answered with MAC {}, expected {}", c.info.mac, pc.mac),
+            });
+        }
+        c.config = Some(pc.clone());
+        Ok(c)
+    }
+
+    async fn connect_at(
+        &self,
+        brand: Arc<dyn Brand>,
+        route: Route,
+        ip: IpAddr,
+        name: String,
+    ) -> Result<Connected> {
+        let credentials = if brand.needs_credentials() {
+            Some(self.credentials(brand.name())?)
+        } else {
+            None
+        };
+        let endpoint = route.open(ip, brand.port()).await?;
+        let plug = brand.connect(endpoint.addr, credentials.as_ref()).await?;
+        let info = plug.info().await?;
+        Ok(Connected {
+            name,
+            config: None,
+            info,
+            target: endpoint.target,
+            plug,
+            endpoint,
+            brand,
+            route,
+            credentials,
+        })
+    }
+}
+
+fn ssh(destination: &str) -> Route {
+    Route::Ssh {
+        destination: destination.to_owned(),
+        lookup: None,
+    }
+}
+
+/// A plug that answered and was checked to be the one asked for.
+pub struct Connected {
+    /// The configured name, or the address it was given by.
+    pub name: String,
+    /// The matching config entry, if any; its rules apply.
+    pub config: Option<PlugConfig>,
+    /// What the plug last reported.
+    pub info: PlugInfo,
+    /// The plug's own address.
+    pub target: SocketAddr,
+    plug: Box<dyn Plug>,
+    // Held, never read: dropping it closes the SSH tunnel the plug is reached through, the way
+    // disposing it would in .NET.
+    endpoint: crate::Endpoint,
+    brand: Arc<dyn Brand>,
+    route: Route,
+    credentials: Option<Credentials>,
+}
+
+impl Connected {
+    fn protected(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.protected)
+    }
+
+    fn min_off(&self) -> Duration {
+        self.config.as_ref().map_or(Duration::ZERO, |c| c.min_off)
+    }
+
+    /// Reads the plug's state again.
+    ///
+    /// # Errors
+    ///
+    /// When the plug does not answer.
+    pub async fn refresh(&mut self) -> Result<&PlugInfo> {
+        self.info = self.plug.info().await?;
+        Ok(&self.info)
+    }
+
+    /// Switches the plug on or off and confirms the new state.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protected`] for `off` on a protected plug without the override, or when the plug
+    /// fails or reports a different state afterwards.
+    pub async fn set(&mut self, on: bool, opts: SwitchOptions) -> Result<()> {
+        if !on && self.protected() && !opts.allow_protected {
+            return Err(Error::Protected(self.name.clone()));
+        }
+        self.plug.set_on(on).await?;
+        self.confirm(on).await
+    }
+
+    async fn confirm(&mut self, on: bool) -> Result<()> {
+        if self.refresh().await?.on == on {
+            Ok(())
+        } else {
+            Err(Error::StateMismatch {
+                name: self.name.clone(),
+                wanted_on: on,
+            })
+        }
+    }
+
+    /// Checks a cycle with `opts` is allowed, and returns the off time it would use.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protected`] for a protected plug without the override, or
+    /// [`Error::OffTooShort`] when `opts.off_for` is below the plug's `min_off`.
+    pub fn plan_cycle(&self, opts: CycleOptions) -> Result<Duration> {
+        if self.protected() && !opts.allow_protected {
+            return Err(Error::Protected(self.name.clone()));
+        }
+        let minimum = self.min_off();
+        match opts.off_for {
+            Some(requested) if requested < minimum => Err(Error::OffTooShort {
+                name: self.name.clone(),
+                minimum,
+                requested,
+            }),
+            Some(requested) => Ok(requested),
+            None => Ok(minimum.max(DEFAULT_OFF)),
+        }
+    }
+
+    /// Switches the plug off, waits, and switches it back on.
+    ///
+    /// Getting power back matters more than anything else here, so switching on is retried with
+    /// a fresh connection (and tunnel) if the first attempt fails.
+    ///
+    /// # Errors
+    ///
+    /// When the plug is protected and not overridden, the off time is too short, or the plug
+    /// cannot be switched. If it went off but could not be switched back on, the error says so.
+    pub async fn cycle(&mut self, opts: CycleOptions) -> Result<Duration> {
+        let off_for = self.plan_cycle(opts)?;
+        self.set(
+            false,
+            SwitchOptions {
+                allow_protected: true,
+            },
+        )
+        .await?;
+        tracing::info!(plug = %self.name, secs = off_for.as_secs_f32(), "off; waiting");
+        tokio::time::sleep(off_for).await;
+
+        let mut last = None;
+        for attempt in 1..=ON_ATTEMPTS {
+            if attempt > 1 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if let Err(e) = self.reconnect().await {
+                    tracing::warn!(plug = %self.name, attempt, "reconnect failed: {e}");
+                    last = Some(e);
+                    continue;
+                }
+            }
+            match self.set(true, SwitchOptions::default()).await {
+                Ok(()) => return Ok(off_for),
+                Err(e) => {
+                    tracing::warn!(plug = %self.name, attempt, "switching on failed: {e}");
+                    last = Some(e);
+                }
+            }
+        }
+        Err(Error::Device {
+            host: self.target.to_string(),
+            message: format!(
+                "plug {} is OFF: switched off but {ON_ATTEMPTS} attempts to switch it back on \
+                 failed; last error: {}",
+                self.name,
+                last.map_or_else(String::new, |e| e.to_string())
+            ),
+        })
+    }
+
+    async fn reconnect(&mut self) -> Result<()> {
+        let endpoint = self.route.open(self.target.ip(), self.brand.port()).await?;
+        self.plug = self
+            .brand
+            .connect(endpoint.addr, self.credentials.as_ref())
+            .await?;
+        self.endpoint = endpoint;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::Mac;
+
+    const MAC_A: &str = "00:00:5E:00:53:01";
+    const MAC_B: &str = "00:00:5E:00:53:02";
+
+    /// Two simulated plugs on a simulated LAN: one at .10 with `MAC_A`, one at .11 with `MAC_B`.
+    #[derive(Default)]
+    struct Lan {
+        on: Mutex<[bool; 2]>,
+        switches: Mutex<Vec<(usize, bool)>>,
+        fail_next_on: Mutex<u32>,
+    }
+
+    struct FakeBrand(Arc<Lan>);
+    struct FakePlug(Arc<Lan>, usize);
+
+    fn index(ip: IpAddr) -> Option<usize> {
+        match ip.to_string().as_str() {
+            "192.0.2.10" => Some(0),
+            "192.0.2.11" => Some(1),
+            _ => None,
+        }
+    }
+
+    #[async_trait]
+    impl Brand for FakeBrand {
+        fn name(&self) -> &'static str {
+            "kasa"
+        }
+        fn port(&self) -> u16 {
+            80
+        }
+        fn needs_credentials(&self) -> bool {
+            false
+        }
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            _: Option<&Credentials>,
+        ) -> Result<Box<dyn Plug>> {
+            let i = index(addr.ip()).ok_or_else(|| Error::Device {
+                host: addr.to_string(),
+                message: "no route to host".into(),
+            })?;
+            Ok(Box::new(FakePlug(self.0.clone(), i)))
+        }
+        async fn discover(&self, _: Duration) -> Result<Vec<(Mac, IpAddr)>> {
+            Ok(vec![
+                (MAC_A.parse()?, "192.0.2.10".parse().unwrap()),
+                (MAC_B.parse()?, "192.0.2.11".parse().unwrap()),
+            ])
+        }
+    }
+
+    #[async_trait]
+    impl Plug for FakePlug {
+        async fn info(&self) -> Result<PlugInfo> {
+            Ok(PlugInfo {
+                alias: format!("plug {}", self.1),
+                model: "fake".into(),
+                mac: [MAC_A, MAC_B][self.1].parse()?,
+                on: self.0.on.lock().unwrap()[self.1],
+                on_for: None,
+                firmware: String::new(),
+                rssi: None,
+            })
+        }
+        async fn set_on(&self, on: bool) -> Result<()> {
+            if on {
+                let mut fail = self.0.fail_next_on.lock().unwrap();
+                if *fail > 0 {
+                    *fail -= 1;
+                    return Err(Error::Device {
+                        host: "fake".into(),
+                        message: "timeout".into(),
+                    });
+                }
+            }
+            self.0.on.lock().unwrap()[self.1] = on;
+            self.0.switches.lock().unwrap().push((self.1, on));
+            Ok(())
+        }
+    }
+
+    fn controller(config: &str) -> (Controller, Arc<Lan>) {
+        let lan = Arc::new(Lan::default());
+        *lan.on.lock().unwrap() = [true, true];
+        let brand: Arc<dyn Brand> = Arc::new(FakeBrand(lan.clone()));
+        let c = Controller::new(Config::parse(config).unwrap())
+            .with_credential_sources(Vec::new())
+            .with_brands(move |_| Ok(brand.clone()));
+        (c, lan)
+    }
+
+    const CONFIG: &str = r#"
+[[plugs]]
+name = "bench"
+mac = "00:00:5E:00:53:01"
+min_off = "8s"
+
+[[plugs]]
+name = "printer"
+mac = "00:00:5E:00:53:02"
+host = "192.0.2.11"
+min_off = "30s"
+protected = true
+"#;
+
+    #[tokio::test]
+    async fn finds_a_plug_by_mac_without_a_host() {
+        let (c, _) = controller(CONFIG);
+        let p = c.connect("bench", None).await.unwrap();
+        assert_eq!(p.target.ip().to_string(), "192.0.2.10");
+        assert_eq!(p.info.mac.to_string(), MAC_A);
+    }
+
+    #[tokio::test]
+    async fn a_stale_host_is_not_trusted() {
+        // The config says bench is at .11, but .11 is now the printer. It must not be used.
+        let stale = CONFIG.replace(
+            "min_off = \"8s\"",
+            "min_off = \"8s\"\nhost = \"192.0.2.11\"",
+        );
+        let (c, _) = controller(&stale);
+        let p = c.connect("bench", None).await.unwrap();
+        assert_eq!(p.target.ip().to_string(), "192.0.2.10");
+    }
+
+    #[tokio::test]
+    async fn protected_plugs_refuse_off_and_cycle() {
+        let (c, lan) = controller(CONFIG);
+        let mut p = c.connect("printer", None).await.unwrap();
+        assert!(matches!(
+            p.set(false, SwitchOptions::default()).await,
+            Err(Error::Protected(_))
+        ));
+        assert!(matches!(
+            p.cycle(CycleOptions::default()).await,
+            Err(Error::Protected(_))
+        ));
+        p.set(true, SwitchOptions::default()).await.unwrap();
+        assert_eq!(*lan.switches.lock().unwrap(), vec![(1, true)]);
+    }
+
+    #[tokio::test]
+    async fn protection_follows_the_mac_when_addressed_by_ip() {
+        let (c, _) = controller(CONFIG);
+        let mut p = c.connect("192.0.2.11", None).await.unwrap();
+        assert_eq!(p.name, "printer");
+        assert!(matches!(
+            p.set(false, SwitchOptions::default()).await,
+            Err(Error::Protected(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cycle_honours_min_off_and_retries_on() {
+        let (c, lan) = controller(CONFIG);
+        let mut p = c.connect("bench", None).await.unwrap();
+        let short = CycleOptions {
+            off_for: Some(Duration::from_secs(3)),
+            ..CycleOptions::default()
+        };
+        assert!(matches!(
+            p.cycle(short).await,
+            Err(Error::OffTooShort { .. })
+        ));
+        assert!(lan.switches.lock().unwrap().is_empty());
+
+        *lan.fail_next_on.lock().unwrap() = 2;
+        let start = tokio::time::Instant::now();
+        let off = p.cycle(CycleOptions::default()).await.unwrap();
+        assert_eq!(off, Duration::from_secs(8));
+        assert!(start.elapsed() >= Duration::from_secs(8));
+        assert_eq!(*lan.switches.lock().unwrap(), vec![(0, false), (0, true)]);
+        assert!(p.info.on);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allowed_protected_cycle_uses_its_minimum() {
+        let (c, _) = controller(CONFIG);
+        let mut p = c.connect("printer", None).await.unwrap();
+        let opts = CycleOptions {
+            allow_protected: true,
+            ..CycleOptions::default()
+        };
+        assert_eq!(p.cycle(opts).await.unwrap(), Duration::from_secs(30));
+    }
+}

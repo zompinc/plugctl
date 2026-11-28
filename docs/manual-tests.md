@@ -1,0 +1,37 @@
+# Manual tests
+
+These need a real plug, so CI does not run them. Run them after changing the Kasa transport, the routes or the controller.
+
+## Setup
+
+1. Write a config with the plug in it (see [config.example.toml](config.example.toml)) and save a login with `plugctl login`, or set `PLUGCTL_KASA_USERNAME` and `PLUGCTL_KASA_PASSWORD`.
+1. Pick a plug whose load can lose power safely. Ask whoever is using that load first.
+
+## Read-only
+
+1. `plugctl list` shows every configured plug with its state, model and MAC.
+1. Remove `host` from a plug behind an SSH route; `plugctl state <name> -v` logs `looked up MAC ... found=Some(...)` and still reaches it.
+1. `plugctl state <ip> --via <route> --json` shows the configured name and `protected` for that plug's MAC.
+1. Compare with python-kasa: `uvx --from python-kasa kasa --host <ip> --device-family IOT.SMARTPLUGSWITCH --encrypt-type KLAP --login-version 2 state` agrees on the state.
+
+The opt-in test does the first check from Rust:
+
+```sh
+PLUGCTL_TEST_PLUG=<name> cargo test --test real_plug
+```
+
+## Refusals (nothing is switched)
+
+1. `plugctl off <protected>` and `plugctl cycle <protected>` fail with "is protected" and print nothing else first.
+1. `plugctl cycle <name> --off 1s` on a plug with a longer `min_off` fails with "must stay off at least".
+
+## Switching
+
+1. `plugctl cycle <name>` prints the off time, and the plug comes back on after it; python-kasa reports the new on time.
+1. `plugctl off <name>`, then `plugctl on <name>`, each confirmed by python-kasa.
+
+The opt-in test cycles the plug:
+
+```sh
+PLUGCTL_TEST_PLUG=<name> PLUGCTL_TEST_SWITCH=1 cargo test --test real_plug
+```

@@ -1,0 +1,68 @@
+name: CI
+
+# Declared null so env.ACT is parseable by the schema linter on real CI, and truthy under act.
+env:
+  ACT:
+  CARGO_TERM_COLOR: always
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    # Hosted runners: this repository is public, and fork pull requests must never run on a
+    # self-hosted runner.
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Nerdbank.GitVersioning calculates from history, which a shallow clone lacks.
+          fetch-depth: 0
+
+      # Installs the toolchain rust-toolchain.toml pins.
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !env.ACT }}
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Lint without keyring
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Docs
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Version
+        run: target/release/plugctl --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugctl-${{ matrix.os }}
+          path: |
+            target/release/plugctl
+            target/release/plugctl.exe
+          if-no-files-found: error
+          retention-days: 5
