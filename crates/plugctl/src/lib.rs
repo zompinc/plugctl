@@ -10,6 +10,7 @@
 //!   the OS keyring).
 //! - [`Config`]: the plugs this machine knows about, identified by MAC address, with a
 //!   per-plug minimum off time and a protected flag.
+//! - [`OffLog`]: when plugctl last switched each plug off, so `on` can wait out `min_off`.
 //! - [`Controller`]: ties them together. It finds a plug, checks that the device answering is the
 //!   one with the configured MAC, and refuses to switch a protected plug off unless told to.
 
@@ -19,6 +20,7 @@ mod credentials;
 mod error;
 pub mod kasa;
 mod mac;
+mod off_log;
 mod plug;
 mod route;
 
@@ -29,5 +31,6 @@ pub use credentials::KeyringCredentials;
 pub use credentials::{CredentialSource, Credentials, EnvCredentials, default_sources};
 pub use error::{Error, Result};
 pub use mac::Mac;
+pub use off_log::OffLog;
 pub use plug::{Brand, Plug, PlugInfo, brand_by_name};
 pub use route::{DEFAULT_LOOKUP, Endpoint, Route};

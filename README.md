@@ -6,7 +6,7 @@ TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the en
 
 - Plugs are identified by **MAC**, so a DHCP move cannot make it switch the wrong device: the MAC the plug reports is checked before anything is sent.
 - **Protected** plugs refuse `off` and `cycle` without `--allow-protected`, however they are addressed.
-- Each plug has a **minimum off time**; `cycle` uses it by default and refuses anything shorter.
+- Each plug has a **minimum off time**: `cycle` uses it by default and refuses anything shorter, and an `on` soon after plugctl's own `off` waits out the rest.
 - Plugs on an isolated network are reached through an **SSH tunnel** on a host that can see them.
 
 ## Build
@@ -41,7 +41,7 @@ A plug can be named by its config name, its MAC, or an IP address. `--via <route
 
 Exit status is 0 on success and 1 on any failure, with the reason on stderr. `cycle` retries switching back on with a fresh connection, and says plainly if the plug was left off.
 
-`min_off` governs `cycle` only: a separate `off` followed by `on` is not held to it, so wait yourself between the two, or use `cycle`.
+`min_off` holds for a separate `off` and `on` too: plugctl records when it switches a plug off (`plugctl/off-times.json` in the user's local data directory), and an `on` within `min_off` of that waits out the rest first. A plug switched off by the app or its button has no record, and is not waited on.
 
 ## Config
 

@@ -148,6 +148,16 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::On { plug } => {
             let mut p = controller()?.connect(&plug, via).await?;
+            if let Some(wait) = p.on_wait() {
+                println!(
+                    "{}: switched off recently; waiting {} to honour min_off",
+                    p.name,
+                    humantime::format_duration(Duration::from_secs(
+                        wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+                    ))
+                );
+                std::io::stdout().flush()?;
+            }
             p.set(true, SwitchOptions::default()).await?;
             print_state(&p);
         }

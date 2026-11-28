@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    Brand, Config, CredentialSource, Credentials, EnvCredentials, Error, Plug, PlugConfig,
+    Brand, Config, CredentialSource, Credentials, EnvCredentials, Error, OffLog, Plug, PlugConfig,
     PlugInfo, Result, Route, brand_by_name, default_sources,
 };
 
@@ -20,6 +20,7 @@ pub struct Controller {
     config: Config,
     sources: Vec<Box<dyn CredentialSource>>,
     brands: Box<BrandFactory>,
+    off_log: Option<OffLog>,
 }
 
 /// Options for [`Connected::set`].
@@ -46,7 +47,15 @@ impl Controller {
             config,
             sources: default_sources(),
             brands: Box::new(brand_by_name),
+            off_log: OffLog::default_path().map(OffLog::new),
         }
+    }
+
+    /// Replaces where off times are recorded; `None` turns waiting out `min_off` on `on` off.
+    #[must_use]
+    pub fn with_off_log(mut self, off_log: Option<OffLog>) -> Self {
+        self.off_log = off_log;
+        self
     }
 
     /// Replaces where logins come from.
@@ -196,6 +205,7 @@ impl Controller {
             brand,
             route,
             credentials,
+            off_log: self.off_log.clone(),
         })
     }
 }
@@ -224,6 +234,7 @@ pub struct Connected {
     brand: Arc<dyn Brand>,
     route: Route,
     credentials: Option<Credentials>,
+    off_log: Option<OffLog>,
 }
 
 impl Connected {
@@ -251,12 +262,43 @@ impl Connected {
     ///
     /// [`Error::Protected`] for `off` on a protected plug without the override, or when the plug
     /// fails or reports a different state afterwards.
+    ///
+    /// Switching on a plug that plugctl switched off less than `min_off` ago first waits out the
+    /// rest; [`on_wait`](Self::on_wait) says how long that will be.
     pub async fn set(&mut self, on: bool, opts: SwitchOptions) -> Result<()> {
         if !on && self.protected() && !opts.allow_protected {
             return Err(Error::Protected(self.name.clone()));
         }
+        if on && let Some(wait) = self.on_wait() {
+            tracing::info!(plug = %self.name, secs = wait.as_secs_f32(), "waiting out min_off");
+            tokio::time::sleep(wait).await;
+        }
         self.plug.set_on(on).await?;
-        self.confirm(on).await
+        self.confirm(on).await?;
+        if let Some(log) = &self.off_log {
+            let mac = self.info.mac;
+            // Not worth failing a switch that worked; it only weakens the next `on`'s wait.
+            if let Err(e) = if on {
+                log.clear(mac)
+            } else {
+                log.record_off(mac)
+            } {
+                tracing::warn!(plug = %self.name, "off log: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// How long switching on would wait first: the rest of `min_off`, when the plug is off and
+    /// plugctl switched it off less than that long ago.
+    #[must_use]
+    pub fn on_wait(&self) -> Option<Duration> {
+        if self.info.on {
+            return None;
+        }
+        let off_for = self.off_log.as_ref()?.off_for(self.info.mac)?;
+        let wait = self.min_off().saturating_sub(off_for);
+        (!wait.is_zero()).then_some(wait)
     }
 
     async fn confirm(&mut self, on: bool) -> Result<()> {
@@ -450,6 +492,7 @@ mod tests {
         let brand: Arc<dyn Brand> = Arc::new(FakeBrand(lan.clone()));
         let c = Controller::new(Config::parse(config).unwrap())
             .with_credential_sources(Vec::new())
+            .with_off_log(None)
             .with_brands(move |_| Ok(brand.clone()));
         (c, lan)
     }
@@ -536,6 +579,28 @@ protected = true
         assert!(start.elapsed() >= Duration::from_secs(8));
         assert_eq!(*lan.switches.lock().unwrap(), vec![(0, false), (0, true)]);
         assert!(p.info.on);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quick_on_waits_out_min_off() {
+        let path = std::env::temp_dir().join(format!("plugctl-wait-{}.json", std::process::id()));
+        let (c, lan) = controller(CONFIG);
+        let c = c.with_off_log(Some(OffLog::new(&path)));
+        let mut p = c.connect("bench", None).await.unwrap();
+        p.set(false, SwitchOptions::default()).await.unwrap();
+
+        // A new connection, as a second `plugctl on` would make.
+        let mut p = c.connect("bench", None).await.unwrap();
+        let wait = p.on_wait().expect("should wait");
+        assert!(wait > Duration::from_secs(7) && wait <= Duration::from_secs(8));
+        let start = tokio::time::Instant::now();
+        p.set(true, SwitchOptions::default()).await.unwrap();
+        assert!(start.elapsed() >= wait);
+        assert_eq!(*lan.switches.lock().unwrap(), vec![(0, false), (0, true)]);
+
+        // Back on, so the record is gone and nothing waits.
+        assert_eq!(OffLog::new(&path).off_for(p.info.mac), None);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test(start_paused = true)]

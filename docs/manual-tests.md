@@ -28,7 +28,7 @@ PLUGCTL_TEST_PLUG=<name> cargo test --test real_plug
 ## Switching
 
 1. `plugctl cycle <name>` prints the off time, and the plug comes back on after it; python-kasa reports the new on time.
-1. `plugctl off <name>`, then `plugctl on <name>`, each confirmed by python-kasa.
+1. `plugctl off <name>`, then `plugctl on <name>` straight away: `on` prints that it is waiting out `min_off`, and python-kasa's "on since" is at least `min_off` after the off.
 
 The opt-in test cycles the plug:
 
