@@ -1,0 +1,11 @@
+# Cargo's build output, anchored to the root so a nested "target" directory is not swept up.
+/target/
+
+# Node tooling for the pre-commit hook.
+/node_modules/
+
+/.vscode/*
+!/.vscode/settings.json
+!/.vscode/tasks.json
+!/.vscode/launch.json
+!/.vscode/extensions.json

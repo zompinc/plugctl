@@ -1,0 +1,12 @@
+{
+  "name": "plugctl-tooling",
+  "private": true,
+  "description": "Pre-commit hook tooling only; plugctl itself is a Rust crate.",
+  "scripts": {
+    "prepare": "husky"
+  },
+  "devDependencies": {
+    "husky": "^9.1.7",
+    "prettier": "^3.10.1"
+  }
+}
