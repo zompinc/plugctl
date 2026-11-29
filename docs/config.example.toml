@@ -1,0 +1,23 @@
+# plugctl config. Copy to the path `plugctl config-path` prints and fill in your own devices.
+# Addresses below are documentation placeholders (RFC 5737, RFC 7042).
+
+# A route reaches plugs on a network this machine cannot see directly, through an SSH host that
+# can. It must log in without a prompt (key auth). `lookup` is optional; by default plugctl reads
+# the dnsmasq DHCP leases and the neighbour table there to map a MAC to its current IP.
+[routes.iot]
+ssh = "user@router.example"
+# lookup = "cat /tmp/dhcp.leases"
+
+[[plugs]]
+name = "bench"                # what you type: plugctl cycle bench
+mac = "00:00:5E:00:53:01"     # identifies the plug; DHCP may move its IP
+route = "iot"                 # omit for a plug on this machine's own network
+host = "192.0.2.10"           # optional hint, tried first and checked against the MAC
+min_off = "8s"                # cycle refuses a shorter --off; the default off time
+
+[[plugs]]
+name = "printer"
+mac = "00:00:5E:00:53:02"
+route = "iot"
+min_off = "30s"
+protected = true              # off and cycle refuse without --allow-protected

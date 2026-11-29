@@ -1,0 +1,45 @@
+[package]
+name = "plugctl-cli"
+version = "0.0.0"
+description = "Command-line front end for the plugctl library"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "plugctl"
+path = "src/main.rs"
+# The library has the same name and the docs; the binary's would overwrite them.
+doc = false
+
+[features]
+default = ["keyring"]
+# `plugctl login` and reading the login from the OS keyring. Container builds can drop it.
+keyring = ["plugctl/keyring"]
+
+[dependencies]
+# Errors with context for the user; the library has its own typed errors.
+anyhow = "1.0"
+# Argument parsing.
+clap = { version = "4.6", features = ["derive", "env"] }
+# Parses durations such as "8s" or "1m30s" for --off.
+humantime = "2.4"
+# The library this CLI is a thin layer over.
+plugctl = { path = "../plugctl", default-features = false }
+# Reads the password at `plugctl login` without echoing it.
+rpassword = "7.5"
+# JSON output for --json.
+serde_json = "1.0"
+# The async runtime the library's network and process I/O runs on.
+tokio = { version = "1.54", features = ["rt", "macros"] }
+# Log output for -v.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+# Nerdbank.GitVersioning's Rust port: the version comes from version.json and git history.
+# It is in beta, so the version is pinned exactly.
+nerdbank-gitversioning = "=3.11.206-beta.g71caefc180"
+
+[lints]
+workspace = true

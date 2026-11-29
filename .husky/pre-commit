@@ -22,5 +22,5 @@ echo "$staged" |
   grep -E -v -e "\.(ico|png|jpg|jpeg|gif|pdf|wasm|bin|dll|lock)$" |
   xargs bash "$(dirname "$0")/../scripts/end-of-file.sh"
 
-# Stack checks go here, e.g. `dotnet format --verify-no-changes <sln> whitespace`
-# or `cargo fmt --check`.
+# Rust formatting, the same check CI runs.
+cargo fmt --check
