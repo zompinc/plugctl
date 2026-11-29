@@ -103,29 +103,30 @@ jobs:
             cargo build --release --locked --target ${{ matrix.target }}
           fi
 
-      # Authenticode-signs plugctl.exe with Zomp's Azure Artifact Signing (formerly Trusted
-      # Signing) account, so SmartScreen and Smart App Control see a known publisher. The
-      # secrets are organization secrets, which pull requests from forks do not get, so those
-      # build unsigned. The sign tool's stable-looking 1.x on nuget.org is a different package;
-      # the real one is still in prerelease.
+      # Authenticode-signs plugctl.exe with Zomp's Azure Trusted Signing account, so SmartScreen
+      # and Smart App Control see a known publisher. sign-universal is Zomp's own signer
+      # (github.com/zompinc/sign-universal). The secrets are organization secrets, which pull
+      # requests from forks do not get, so those build unsigned.
       - name: Sign
         if: ${{ runner.os == 'Windows' && !env.ACT && env.CAN_SIGN == 'true' }}
         shell: pwsh
-        # The default Azure credential chain reads these.
+        # sign-universal reads these, as DefaultAzureCredential does.
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNER_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_SIGNER_CLIENT_SECRET }}
         run: |
-          dotnet tool install sign --version 0.9.1-beta.26552.4 --tool-path "$env:RUNNER_TEMP/sign"
+          dotnet tool install SignUniversal.Cli --version 1.0.39 --tool-path "$env:RUNNER_TEMP/sign"
+          $su = "$env:RUNNER_TEMP/sign/sign-universal"
           $exe = "target/${{ matrix.target }}/release/plugctl.exe"
-          & "$env:RUNNER_TEMP/sign/sign" code artifact-signing $exe `
-            --artifact-signing-endpoint "${{ secrets.TRUSTED_SIGNING_ENDPOINT }}" `
-            --artifact-signing-account "${{ secrets.TRUSTED_SIGNING_ACCOUNT }}" `
-            --artifact-signing-certificate-profile "${{ secrets.TRUSTED_SIGNING_CERTIFICATE_PROFILE }}" `
-            --description plugctl --description-url "https://github.com/${{ github.repository }}" `
-            -v information
+          & $su sign $exe `
+            --trusted-signing-endpoint "${{ secrets.TRUSTED_SIGNING_ENDPOINT }}" `
+            --trusted-signing-account "${{ secrets.TRUSTED_SIGNING_ACCOUNT }}" `
+            --trusted-signing-certificate-profile "${{ secrets.TRUSTED_SIGNING_CERTIFICATE_PROFILE }}"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $su verify $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # verify leaves trust to Windows; this asks Windows whether it trusts the chain.
           $sig = Get-AuthenticodeSignature $exe
           "$($sig.Status): $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne 'Valid') { exit 1 }
