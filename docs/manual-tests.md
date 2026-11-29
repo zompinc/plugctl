@@ -13,6 +13,7 @@ These need a real plug, so CI does not run them. Run them after changing the Kas
 1. Remove `host` from a plug behind an SSH route; `plugctl state <name> -v` logs `looked up MAC ... found=Some(...)` and still reaches it.
 1. `plugctl state <ip> --via <route> --json` shows the configured name and `protected` for that plug's MAC.
 1. Compare with python-kasa: `uvx --from python-kasa kasa --host <ip> --device-family IOT.SMARTPLUGSWITCH --encrypt-type KLAP --login-version 2 state` agrees on the state.
+1. For a bulb, `plugctl state <bulb>` agrees with python-kasa's `--device-family IOT.SMARTBULB` on/off, both while it is on and while it is off.
 
 The opt-in test does the first check from Rust:
 
@@ -44,6 +45,7 @@ After changing the Dockerfile or the image job, with an image built from the rel
 
 1. `plugctl cycle <name>` prints the off time, and the plug comes back on after it; python-kasa reports the new on time.
 1. `plugctl off <name>`, then `plugctl on <name>` straight away: `on` prints that it is waiting out `min_off`, and python-kasa's "on since" is at least `min_off` after the off.
+1. On a bulb, `plugctl off <bulb>` and `plugctl on <bulb>` switch it at once, with no fade, and it comes back at the brightness and colour it had.
 
 The opt-in test cycles the plug:
 
