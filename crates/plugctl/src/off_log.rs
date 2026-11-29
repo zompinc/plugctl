@@ -23,10 +23,13 @@ impl OffLog {
         Self { path: path.into() }
     }
 
-    /// `plugctl/off-times.json` in the user's local data directory
-    /// (`%LOCALAPPDATA%` on Windows, `~/.local/share` on Linux).
+    /// `PLUGCTL_OFF_LOG` when set, else `plugctl/off-times.json` in the user's local data
+    /// directory (`%LOCALAPPDATA%` on Windows, `~/.local/share` on Linux).
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("PLUGCTL_OFF_LOG") {
+            return Some(PathBuf::from(p));
+        }
         dirs::data_local_dir().map(|d| d.join("plugctl").join("off-times.json"))
     }
 

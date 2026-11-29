@@ -1,0 +1,3 @@
+# The build context only needs the Dockerfile and bin/.
+*
+!bin/
