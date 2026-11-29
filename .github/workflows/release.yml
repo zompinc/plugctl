@@ -1,7 +1,9 @@
 name: Release
 
 # Builds plugctl for each platform and publishes a GitHub release with the archives, plus the
-# container image ghcr.io/zompinc/plugctl built from the Linux binaries.
+# container image ghcr.io/zompinc/plugctl built from the Linux binaries. Both carry build
+# provenance: `gh attestation verify <file> -R zompinc/plugctl` (or oci://<image>) checks that
+# this workflow built them, and from which commit.
 #
 # - Run it from the Actions tab (workflow_dispatch) on master: it tags the commit with the
 #   version Nerdbank.GitVersioning calculates and publishes.
@@ -124,6 +126,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # For the provenance attestation: a GitHub OIDC token to sign it, and the right to store it.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -161,6 +166,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - uses: docker/build-push-action@v6
+        id: push
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -173,6 +179,12 @@ jobs:
             org.opencontainers.image.version=${{ needs.version.outputs.version }}
             org.opencontainers.image.licenses=MIT
             org.opencontainers.image.description=Switch or power-cycle smart plugs by MAC
+      - uses: actions/attest-build-provenance@v4
+        if: ${{ github.event_name != 'pull_request' }}
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   publish:
     needs: [version, build, image]
@@ -180,11 +192,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
 
       - name: Publish
         env:
