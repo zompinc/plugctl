@@ -5,7 +5,7 @@
   <metadata>
     <id>plugctl</id>
     <version>0.0.0</version>
-    <title>plugctl</title>
+    <title>plugctl (smart plug control)</title>
     <authors>Zomp Inc.</authors>
     <owners>zompinc</owners>
     <projectUrl>https://github.com/zompinc/plugctl</projectUrl>
