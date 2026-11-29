@@ -595,7 +595,9 @@ protected = true
         assert!(wait > Duration::from_secs(7) && wait <= Duration::from_secs(8));
         let start = tokio::time::Instant::now();
         p.set(true, SwitchOptions::default()).await.unwrap();
-        assert!(start.elapsed() >= wait);
+        // `set` works the wait out again from the wall clock a moment later, so it can be a few
+        // milliseconds shorter than `wait`; most of it must still have been slept.
+        assert!(start.elapsed() > wait.saturating_sub(Duration::from_secs(1)));
         assert_eq!(*lan.switches.lock().unwrap(), vec![(0, false), (0, true)]);
 
         // Back on, so the record is gone and nothing waits.
