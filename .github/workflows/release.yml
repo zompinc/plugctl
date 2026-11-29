@@ -23,7 +23,28 @@ permissions:
   contents: read
 
 jobs:
+  # The version, from a native build's `--version`, minus the +commit suffix. Cross-built
+  # binaries cannot run on the runner, so they take it from here.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Nerdbank.GitVersioning calculates from history, which a shallow clone lacks.
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !env.ACT }}
+      - id: version
+        run: |
+          version=$(cargo run -q --locked -p plugctl-cli -- --version | awk '{print $2}' | cut -d+ -f1)
+          [ -n "$version" ] || { echo "no version"; exit 1; }
+          echo "plugctl $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -64,22 +85,16 @@ jobs:
           fi
 
       - name: Package
-        id: package
         shell: bash
         run: |
           dir=target/${{ matrix.target }}/release
           exe=plugctl; [ -f "$dir/plugctl.exe" ] && exe=plugctl.exe
-          # The version the binary reports, without the +commit suffix. Cross-built binaries
-          # cannot run here, so read the stamp from the build script's output instead.
-          version=$(grep -rhoa 'PLUGCTL_VERSION=[^ ]*' target/${{ matrix.target }}/release/build/plugctl-cli-*/output | head -1 | cut -d= -f2 | cut -d+ -f1)
-          [ -n "$version" ] || { echo "no version stamp found"; exit 1; }
-          name=plugctl-$version-${{ matrix.target }}
+          name=plugctl-${{ needs.version.outputs.version }}-${{ matrix.target }}
           mkdir -p "dist/$name"
           cp "$dir/$exe" README.md LICENSE docs/config.example.toml "dist/$name/"
           cd dist
           if [ "$exe" = plugctl.exe ]; then 7z a -bd "$name.zip" "$name" > /dev/null; else tar czf "$name.tar.gz" "$name"; fi
           rm -r "$name"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -88,11 +103,8 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
-    outputs:
-      version: ${{ steps.package.outputs.version }}
-
   publish:
-    needs: build
+    needs: [version, build]
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
@@ -106,7 +118,7 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           tag=v$VERSION
           if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "$tag" ]; then
