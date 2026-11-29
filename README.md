@@ -20,7 +20,7 @@ gh attestation verify plugctl-<version>-<target>.tar.gz -R zompinc/plugctl
 gh attestation verify oci://ghcr.io/zompinc/plugctl:<version> -R zompinc/plugctl
 ```
 
-The binaries are not code-signed. On macOS, a binary downloaded with a browser needs `xattr -d com.apple.quarantine plugctl` before it runs.
+The Windows binary is Authenticode-signed by Zomp Inc.; the macOS binaries are not signed yet. On macOS, a binary downloaded with a browser needs `xattr -d com.apple.quarantine plugctl` before it runs.
 
 ### Container
 
