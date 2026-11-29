@@ -27,6 +27,14 @@ PLUGCTL_TEST_PLUG=<name> cargo test --test real_plug
 1. With a scratch config (`PLUGCTL_CONFIG`), `plugctl add <name> <ip>` appends an entry with the plug's MAC; adding the same name or MAC again is refused, as is `--via` with a route the config lacks.
 1. Remove `host` from a direct plug: `plugctl state <name> -v` logs the ARP-cache lookup and still reaches it.
 
+## Container
+
+After changing the Dockerfile or the image job, with an image built from the release binaries (the workflow's Unpack step shows the layout):
+
+1. `docker run --rm <image> --version` prints the release version, and `config-path` prints `/config/config.toml`.
+1. With a config and login files mounted at `/config`, `docker run --rm --network host ... state <name>` reaches a plug directly on a Linux host.
+1. With keys and `known_hosts` in `/home/plugctl/.ssh`, `state <name>` reaches a plug behind an SSH route.
+
 ## Refusals (nothing is switched)
 
 1. `plugctl off <protected>` and `plugctl cycle <protected>` fail with "is protected" and print nothing else first.

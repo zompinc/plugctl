@@ -13,6 +13,20 @@ TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the en
 
 Download the archive for your platform from [Releases](https://github.com/zompinc/plugctl/releases) and put `plugctl` (or `plugctl.exe`) on your `PATH`. There are static Linux builds for x86_64 and aarch64 (which also run on aarch64 OpenWrt routers), Windows x86_64, and macOS on Apple silicon and Intel. `SHA256SUMS` lists each archive's checksum.
 
+### Container
+
+Each release is also an image for linux/amd64 and linux/arm64, `ghcr.io/zompinc/plugctl:<version>` (`latest` follows stable releases only). It keeps the config and the off-time log in `/config`, and takes the login from the environment, since there is no keyring in a container:
+
+```sh
+docker run --rm --network host -v ~/.config/plugctl:/config \
+  -e KASA_USERNAME -e KASA_PASSWORD \
+  ghcr.io/zompinc/plugctl:<version> state bench
+```
+
+- `--network host` is what lets discovery broadcasts and direct connections reach the plugs. It works on a Linux host; Docker Desktop on Windows and macOS runs containers in a VM that may not see the plugs' network, so use an SSH route or the native binary there.
+- For [Docker secrets](https://docs.docker.com/engine/swarm/secrets/) or other mounted files, set `PLUGCTL_KASA_USERNAME_FILE` and `PLUGCTL_KASA_PASSWORD_FILE` to their paths instead.
+- For an SSH route, mount the keys and `known_hosts` with `-v ~/.ssh:/home/plugctl/.ssh:ro`. The container runs as uid 1000, which must own them, as it usually does for the first user on a Linux host.
+
 ## Build
 
 Needs Rust; the exact toolchain is pinned in `rust-toolchain.toml`, and `rustup` installs it on first build.
@@ -47,7 +61,7 @@ A plug can be named by its config name, its MAC, or an IP address. `--via <route
 
 Exit status is 0 on success and 1 on any failure, with the reason on stderr. `cycle` retries switching back on with a fresh connection, and says plainly if the plug was left off.
 
-`min_off` holds for a separate `off` and `on` too: plugctl records when it switches a plug off (`plugctl/off-times.json` in the user's local data directory), and an `on` within `min_off` of that waits out the rest first. A plug switched off by the app or its button has no record, and is not waited on.
+`min_off` holds for a separate `off` and `on` too: plugctl records when it switches a plug off (`plugctl/off-times.json` in the user's local data directory, or wherever `PLUGCTL_OFF_LOG` points), and an `on` within `min_off` of that waits out the rest first. A plug switched off by the app or its button has no record, and is not waited on.
 
 ## Config
 
