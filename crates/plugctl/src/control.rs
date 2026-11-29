@@ -32,6 +32,48 @@ pub struct SwitchOptions {
     pub allow_protected: bool,
 }
 
+/// What [`Connected::wait_power`] waits for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PowerCondition {
+    /// More than this many watts: the load is powered and drawing.
+    Above(f64),
+    /// Less than this many watts: the load is idle or off.
+    Below(f64),
+}
+
+impl PowerCondition {
+    /// Whether `watts` meets it.
+    #[must_use]
+    pub fn met(self, watts: f64) -> bool {
+        match self {
+            Self::Above(w) => watts > w,
+            Self::Below(w) => watts < w,
+        }
+    }
+}
+
+impl std::fmt::Display for PowerCondition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Above(w) => write!(f, "above {w} W"),
+            Self::Below(w) => write!(f, "below {w} W"),
+        }
+    }
+}
+
+/// Options for [`Connected::wait_power`].
+#[derive(Clone, Copy, Debug)]
+pub struct PowerWait {
+    /// What to wait for.
+    pub condition: PowerCondition,
+    /// How long it must hold without a break; zero for one reading.
+    pub hold: Duration,
+    /// How long to wait in all before giving up.
+    pub timeout: Duration,
+    /// How often to read the meter.
+    pub interval: Duration,
+}
+
 /// Options for [`Connected::cycle`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CycleOptions {
@@ -461,6 +503,77 @@ impl Connected {
         })
     }
 
+    /// The power drawn through the plug now, in watts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPowerMeter`] for a device without one, or when the plug does not answer.
+    pub async fn power(&self) -> Result<f64> {
+        self.plug
+            .power()
+            .await?
+            .ok_or_else(|| Error::NoPowerMeter(self.name.clone()))
+    }
+
+    /// Reads the meter every `opts.interval` until the draw has met `opts.condition` for
+    /// `opts.hold`, and returns the last reading. For telling a load that came back up after a
+    /// cycle from one that did not, or waiting for one to go idle.
+    ///
+    /// A failed reading breaks the hold and reconnects; it only fails the wait at the timeout.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPowerMeter`] at once for a device without one, or [`Error::PowerTimeout`].
+    pub async fn wait_power(&mut self, opts: PowerWait) -> Result<f64> {
+        let start = tokio::time::Instant::now();
+        let deadline = start + opts.timeout;
+        let mut met_since = None;
+        let mut last = None;
+        loop {
+            match self.plug.power().await {
+                Ok(Some(w)) => {
+                    last = Some(w);
+                    let now = tokio::time::Instant::now();
+                    if opts.condition.met(w) {
+                        let since = *met_since.get_or_insert(now);
+                        if now - since >= opts.hold {
+                            return Ok(w);
+                        }
+                    } else {
+                        met_since = None;
+                    }
+                    tracing::debug!(plug = %self.name, watts = w, "power");
+                }
+                Ok(None) => return Err(Error::NoPowerMeter(self.name.clone())),
+                Err(e) => {
+                    tracing::warn!(plug = %self.name, "reading power: {e}");
+                    met_since = None;
+                    if let Err(e) = self.reconnect().await {
+                        tracing::warn!(plug = %self.name, "reconnect failed: {e}");
+                    }
+                }
+            }
+            if tokio::time::Instant::now() + opts.interval > deadline {
+                let condition = if opts.hold.is_zero() {
+                    opts.condition.to_string()
+                } else {
+                    format!(
+                        "{} for {}",
+                        opts.condition,
+                        humantime::format_duration(opts.hold)
+                    )
+                };
+                return Err(Error::PowerTimeout {
+                    name: self.name.clone(),
+                    condition,
+                    timeout: opts.timeout,
+                    last,
+                });
+            }
+            tokio::time::sleep(opts.interval).await;
+        }
+    }
+
     async fn reconnect(&mut self) -> Result<()> {
         let endpoint = self.route.open(self.target.ip(), self.brand.port()).await?;
         self.plug = self
@@ -492,6 +605,8 @@ mod tests {
         on: Mutex<[bool; 2]>,
         switches: Mutex<Vec<(usize, bool)>>,
         fail_next_on: Mutex<u32>,
+        /// Watts drawn by plug 0 for each meter reading, in turn; the last one repeats.
+        readings: Mutex<Vec<f64>>,
     }
 
     struct FakeBrand(Arc<Lan>);
@@ -572,6 +687,19 @@ mod tests {
             self.0.switches.lock().unwrap().push((self.1, on));
             Ok(())
         }
+        async fn power(&self) -> Result<Option<f64>> {
+            // Plug 1 has no meter.
+            if self.1 == 1 {
+                return Ok(None);
+            }
+            let mut r = self.0.readings.lock().unwrap();
+            let w = if r.len() > 1 {
+                r.remove(0)
+            } else {
+                r.first().copied().unwrap_or(0.0)
+            };
+            Ok(Some(w))
+        }
     }
 
     fn controller(config: &str) -> (Controller, Arc<Lan>) {
@@ -591,6 +719,50 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir().join(format!("plugctl-test-locks-{}-{n}", std::process::id()))
+    }
+
+    fn wait(condition: PowerCondition, hold: u64, timeout: u64) -> PowerWait {
+        PowerWait {
+            condition,
+            hold: Duration::from_secs(hold),
+            timeout: Duration::from_secs(timeout),
+            interval: Duration::from_secs(1),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_power_to_hold() {
+        let (c, lan) = controller(CONFIG);
+        // Booting: a spike, a dip, then a steady draw.
+        *lan.readings.lock().unwrap() = vec![0.0, 4.0, 0.5, 3.0, 3.1, 3.2, 3.0];
+        let mut p = c.connect("bench", None).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let w = p
+            .wait_power(wait(PowerCondition::Above(2.0), 2, 30))
+            .await
+            .unwrap();
+        // The 4 W spike did not count: the hold restarted after the dip.
+        assert!((w - 3.2).abs() < 1e-9, "{w}");
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn power_wait_times_out_with_the_last_reading() {
+        let (c, lan) = controller(CONFIG);
+        *lan.readings.lock().unwrap() = vec![0.4];
+        let mut p = c.connect("bench", None).await.unwrap();
+        let err = p
+            .wait_power(wait(PowerCondition::Above(2.0), 0, 5))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not above 2 W within 5s") && msg.contains("0.4 W"),
+            "{msg}"
+        );
+
+        let p = c.connect("printer", None).await.unwrap();
+        assert!(matches!(p.power().await, Err(Error::NoPowerMeter(_))));
     }
 
     #[tokio::test]

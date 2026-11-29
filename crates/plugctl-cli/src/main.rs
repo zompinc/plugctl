@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use plugctl::{
     Config, Connected, Controller, Credentials, CycleOptions, HELD_ENV, Locks, Mac, PlugInfo,
-    SwitchOptions,
+    PowerCondition, PowerWait, SwitchOptions,
 };
 
 #[derive(Parser)]
@@ -81,6 +81,11 @@ enum Command {
         #[arg(long)]
         allow_protected: bool,
     },
+    /// Wait until the power drawn through a plug crosses a level, on plugs with a power meter.
+    ///
+    /// For checking that a load came back up after `cycle`: `plugctl wait bench --above 2W
+    /// --for 5s --timeout 60s`. Exits 1 if it does not happen in time.
+    Wait(WaitArgs),
     /// Hold a plug's lock while COMMAND runs, so no other job switches it meanwhile.
     ///
     /// plugctl calls inside COMMAND switch the plug as usual. Exits with COMMAND's status.
@@ -137,6 +142,28 @@ enum Command {
         #[arg(long)]
         protected: bool,
     },
+}
+
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("level").required(true).args(["above", "below"])))]
+struct WaitArgs {
+    /// Config name, MAC or IP address.
+    plug: String,
+    /// Wait for more than this, such as 2W or 500mW.
+    #[arg(long, value_parser = parse_watts)]
+    above: Option<f64>,
+    /// Wait for less than this, such as 1W.
+    #[arg(long, value_parser = parse_watts)]
+    below: Option<f64>,
+    /// How long the level must hold without a break.
+    #[arg(long = "for", default_value = "0s", value_parser = humantime::parse_duration)]
+    hold: Duration,
+    /// How long to wait in all.
+    #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
+    timeout: Duration,
+    /// How often to read the meter.
+    #[arg(long, default_value = "1s", value_parser = humantime::parse_duration)]
+    interval: Duration,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -211,10 +238,14 @@ async fn run(cli: Cli) -> Result<()> {
         Command::List { json } => list(&controller()?, via, json).await?,
         Command::State { plug, json } => {
             let p = controller()?.connect(&plug, via).await?;
+            // A plug without a meter just has no reading; that is not a failure here.
+            let power = p.power().await.ok();
             if json {
-                println!("{}", serde_json::to_string_pretty(&describe(&p))?);
+                let mut v = describe(&p);
+                v["power_w"] = serde_json::json!(power);
+                println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
-                print_state(&p);
+                print_state_with(&p, power);
             }
         }
         Command::On { plug } => {
@@ -252,11 +283,30 @@ async fn run(cli: Cli) -> Result<()> {
             };
             cycle(controller()?.connect(&plug, via).await?, opts).await?;
         }
+        Command::Wait(args) => wait(controller()?, via, args).await?,
         Command::Lock { plug, command } => {
             let controller = controller()?;
             std::process::exit(hold_lock(&controller, &plug, &command).await?);
         }
     }
+    Ok(())
+}
+
+async fn wait(controller: Controller, via: Option<&str>, args: WaitArgs) -> Result<()> {
+    let condition = match (args.above, args.below) {
+        (Some(w), _) => PowerCondition::Above(w),
+        (None, Some(w)) => PowerCondition::Below(w),
+        (None, None) => bail!("give --above or --below"),
+    };
+    let opts = PowerWait {
+        condition,
+        hold: args.hold,
+        timeout: args.timeout,
+        interval: args.interval,
+    };
+    let mut p = controller.connect(&args.plug, via).await?;
+    let watts = p.wait_power(opts).await?;
+    println!("{}: {watts:.1} W, {}", p.name, opts.condition);
     Ok(())
 }
 
@@ -482,7 +532,25 @@ fn describe(p: &Connected) -> serde_json::Value {
     })
 }
 
+/// Parses a power level: `2`, `2W`, `2.5 W` or `500mW`.
+fn parse_watts(s: &str) -> Result<f64, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let (number, scale) = if let Some(n) = t.strip_suffix("mw") {
+        (n, 0.001)
+    } else {
+        (t.strip_suffix('w').unwrap_or(&t), 1.0)
+    };
+    match number.trim().parse::<f64>() {
+        Ok(w) if w.is_finite() && w >= 0.0 => Ok(w * scale),
+        _ => Err(format!("{s:?} is not a power level such as 2W or 500mW")),
+    }
+}
+
 fn print_state(p: &Connected) {
+    print_state_with(p, None);
+}
+
+fn print_state_with(p: &Connected, power: Option<f64>) {
     let i = &p.info;
     let state = if i.on { "on" } else { "off" };
     let since = i
@@ -491,6 +559,10 @@ fn print_state(p: &Connected) {
         .map_or_else(String::new, |d| {
             format!(", on for {}", humantime::format_duration(d))
         });
+    let since = match power {
+        Some(w) => format!("{since}, {w:.1} W"),
+        None => since,
+    };
     let alias = if i.alias == p.name {
         String::new()
     } else {
@@ -553,4 +625,18 @@ fn save_login(_: &str, _: &Credentials) -> Result<()> {
 #[cfg(not(feature = "keyring"))]
 fn logout(_: &str) -> Result<()> {
     bail!("this build has no keyring support")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_watts() {
+        assert_eq!(parse_watts("2"), Ok(2.0));
+        assert_eq!(parse_watts("2.5 W"), Ok(2.5));
+        assert_eq!(parse_watts("500mW"), Ok(0.5));
+        assert!(parse_watts("-1W").is_err());
+        assert!(parse_watts("lots").is_err());
+    }
 }

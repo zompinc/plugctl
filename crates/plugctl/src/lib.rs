@@ -27,7 +27,9 @@ mod plug;
 mod route;
 
 pub use config::{Config, PlugConfig, RouteConfig};
-pub use control::{Connected, Controller, CycleOptions, DEFAULT_OFF, SwitchOptions};
+pub use control::{
+    Connected, Controller, CycleOptions, DEFAULT_OFF, PowerCondition, PowerWait, SwitchOptions,
+};
 #[cfg(feature = "keyring")]
 pub use credentials::KeyringCredentials;
 pub use credentials::{CredentialSource, Credentials, EnvCredentials, default_sources};

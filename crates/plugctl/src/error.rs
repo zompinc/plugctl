@@ -107,6 +107,27 @@ pub enum Error {
         holder: String,
     },
 
+    /// The device has no power meter.
+    #[error("plug {0} has no power meter")]
+    NoPowerMeter(String),
+
+    /// The power draw did not meet the condition in time.
+    #[error(
+        "plug {name}: power not {condition} within {} (last reading {})",
+        humantime::format_duration(*timeout),
+        last.map_or_else(|| "none".into(), |w| format!("{w:.1} W"))
+    )]
+    PowerTimeout {
+        /// The plug's configured name.
+        name: String,
+        /// The condition, such as `above 2 W for 3s`.
+        condition: String,
+        /// How long it was waited for.
+        timeout: Duration,
+        /// The last reading, if any succeeded.
+        last: Option<f64>,
+    },
+
     /// A MAC address string did not parse.
     #[error("not a MAC address: {0:?}")]
     BadMac(String),

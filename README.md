@@ -74,6 +74,7 @@ plugctl off bench
 plugctl cycle bench          # off for the plug's min_off (or 5 s), then on
 plugctl cycle bench --off 20s
 plugctl lock bench -- ./run-tests.sh         # no other job switches bench until this ends
+plugctl wait bench --above 2W --for 5s       # on plugs with a power meter: wait for the load to draw
 ```
 
 A plug can be named by its config name, its MAC, or an IP address. `--via <route>` sends a request through a configured route (or a raw SSH destination). A plug given by IP still gets the rules of whichever configured plug has its MAC.
@@ -81,6 +82,10 @@ A plug can be named by its config name, its MAC, or an IP address. `--via <route
 Exit status is 0 on success and 1 on any failure, with the reason on stderr. `cycle` retries switching back on with a fresh connection, and says plainly if the plug was left off.
 
 `min_off` holds for a separate `off` and `on` too: plugctl records when it switches a plug off (`plugctl/off-times.json` in the user's local data directory, or wherever `PLUGCTL_OFF_LOG` points), and an `on` within `min_off` of that waits out the rest first. A plug switched off by the app or its button has no record, and is not waited on.
+
+### Power
+
+On devices with a power meter (Kasa KP115, KP125 and HS110 plugs, and Kasa bulbs such as the KL125), `state` shows the draw in watts (`power_w` in `--json`). `plugctl wait <plug> --above 2W` waits until it is over that, which after a `cycle` tells a load that came back up from one that did not; `--below` waits for it to go idle. `--for 5s` makes the level hold that long without a break, so a spike at power-on does not count, and `--timeout` (60 s by default) bounds the wait, after which it exits 1 with the last reading. A plug without a meter fails at once.
 
 ### Locks
 

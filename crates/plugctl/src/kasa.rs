@@ -109,6 +109,14 @@ impl Kind {
         }
     }
 
+    /// The module that reports power draw, on devices with a meter.
+    fn emeter_module(self) -> &'static str {
+        match self {
+            Self::Relay => "emeter",
+            Self::Bulb | Self::LightStrip => "smartlife.iot.common.emeter",
+        }
+    }
+
     /// The JSON command that switches a device of this kind.
     fn switch_command(self, on: bool) -> String {
         let (module, method) = self.switch_target();
@@ -172,6 +180,29 @@ fn parse_sysinfo(reply: &str) -> std::result::Result<(PlugInfo, Kind), String> {
     Ok((info, kind))
 }
 
+/// Reads the watts from a `get_realtime` reply, or `None` when the device has no meter (it
+/// answers with a non-zero `err_code`, or without the module at all).
+fn parse_power(kind: Kind, reply: &str) -> std::result::Result<Option<f64>, String> {
+    let v: serde_json::Value = serde_json::from_str(reply).map_err(|e| e.to_string())?;
+    let Some(r) = v
+        .get(kind.emeter_module())
+        .and_then(|m| m.get("get_realtime"))
+    else {
+        return Ok(None);
+    };
+    if r.get("err_code").and_then(serde_json::Value::as_i64) != Some(0) {
+        return Ok(None);
+    }
+    // Newer firmware reports milliwatts; the first HS110 hardware reported watts.
+    let mw = r.get("power_mw").and_then(serde_json::Value::as_f64);
+    let w = r.get("power").and_then(serde_json::Value::as_f64);
+    match (mw, w) {
+        (Some(mw), _) => Ok(Some(mw / 1000.0)),
+        (None, Some(w)) => Ok(Some(w)),
+        (None, None) => Err(format!("meter reply has no power: {reply}")),
+    }
+}
+
 /// Checks the `err_code` in a switch reply. A device without the module answers with a
 /// non-zero code rather than failing the request, so without this a plug command sent to a
 /// bulb would look like it worked.
@@ -208,12 +239,7 @@ impl Plug for KasaPlug {
     }
 
     async fn set_on(&self, on: bool) -> Result<()> {
-        let kind = if let Some(k) = self.kind.get() {
-            *k
-        } else {
-            self.info().await?;
-            self.kind.get().copied().unwrap_or(Kind::Relay)
-        };
+        let kind = self.kind().await?;
         let reply = self
             .transport
             .send(&kind.switch_command(on))
@@ -221,9 +247,29 @@ impl Plug for KasaPlug {
             .map_err(|e| device_error(self.addr, &e))?;
         check_switch_reply(kind, &reply).map_err(|m| self.error(m))
     }
+
+    async fn power(&self) -> Result<Option<f64>> {
+        let kind = self.kind().await?;
+        let command = serde_json::json!({ kind.emeter_module(): { "get_realtime": {} } });
+        let reply = self
+            .transport
+            .send(&command.to_string())
+            .await
+            .map_err(|e| device_error(self.addr, &e))?;
+        parse_power(kind, &reply).map_err(|m| self.error(m))
+    }
 }
 
 impl KasaPlug {
+    /// What kind of device this is, reading sysinfo first if nothing has yet.
+    async fn kind(&self) -> Result<Kind> {
+        if let Some(k) = self.kind.get() {
+            return Ok(*k);
+        }
+        self.info().await?;
+        Ok(self.kind.get().copied().unwrap_or(Kind::Relay))
+    }
+
     fn error(&self, message: String) -> Error {
         Error::Device {
             host: self.addr.to_string(),
@@ -468,6 +514,18 @@ mod tests {
             v(Kind::Bulb.switch_command(true)),
             serde_json::json!({"smartlife.iot.smartbulb.lightingservice":{"transition_light_state":{"on_off":1,"transition_period":0}}})
         );
+    }
+
+    #[test]
+    fn reads_power() {
+        let bulb = r#"{"smartlife.iot.common.emeter":{"get_realtime":{"power_mw":8500,"total_wh":12,"err_code":0}}}"#;
+        assert_eq!(parse_power(Kind::Bulb, bulb), Ok(Some(8.5)));
+        let old = r#"{"emeter":{"get_realtime":{"power":3.25,"current":0.03,"voltage":120.1,"err_code":0}}}"#;
+        assert_eq!(parse_power(Kind::Relay, old), Ok(Some(3.25)));
+        let none = r#"{"emeter":{"err_code":-1,"err_msg":"module not support"}}"#;
+        assert_eq!(parse_power(Kind::Relay, none), Ok(None));
+        let none = r#"{"emeter":{"get_realtime":{"err_code":-2,"err_msg":"member not support"}}}"#;
+        assert_eq!(parse_power(Kind::Relay, none), Ok(None));
     }
 
     #[test]
