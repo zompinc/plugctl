@@ -13,6 +13,15 @@ TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the en
 
 Download the archive for your platform from [Releases](https://github.com/zompinc/plugctl/releases) and put `plugctl` (or `plugctl.exe`) on your `PATH`. There are static Linux builds for x86_64 and aarch64 (which also run on aarch64 OpenWrt routers), Windows x86_64, and macOS on Apple silicon and Intel. `SHA256SUMS` lists each archive's checksum.
 
+Each archive and image carries a build provenance attestation, which shows that this repository's release workflow built it and from which commit:
+
+```sh
+gh attestation verify plugctl-<version>-<target>.tar.gz -R zompinc/plugctl
+gh attestation verify oci://ghcr.io/zompinc/plugctl:<version> -R zompinc/plugctl
+```
+
+The Windows binary is Authenticode-signed by Zomp Inc.; the macOS binaries are not signed yet. On macOS, a binary downloaded with a browser needs `xattr -d com.apple.quarantine plugctl` before it runs.
+
 ### Container
 
 Each release is also an image for linux/amd64 and linux/arm64, `ghcr.io/zompinc/plugctl:<version>` (`latest` follows stable releases only). It keeps the config and the off-time log in `/config`, and takes the login from the environment, since there is no keyring in a container:
