@@ -2,7 +2,7 @@
 
 Switch or power-cycle smart plugs from scripts, CI jobs and Rust: one binary, no Python or .NET at run time. Built for power-cycling hardware under test, where switching the wrong plug, or switching it back on too soon, is the thing to avoid.
 
-TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the encrypted HTTP protocol that needs the TP-Link account login). Other brands can be added behind the same `Brand` and `Plug` traits.
+TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the encrypted HTTP protocol that needs the TP-Link account login). Kasa bulbs work too, for on, off, state and cycle only: no brightness or colour. Other brands can be added behind the same `Brand` and `Plug` traits.
 
 - Plugs are identified by **MAC**, so a DHCP move cannot make it switch the wrong device: the MAC the plug reports is checked before anything is sent.
 - **Protected** plugs refuse `off` and `cycle` without `--allow-protected`, however they are addressed.
