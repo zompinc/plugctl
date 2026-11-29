@@ -21,13 +21,30 @@ impl Mac {
 
     /// Finds this MAC anywhere in `text`, in any of the accepted spellings.
     ///
-    /// Used on lookup output such as DHCP lease files and neighbour tables.
+    /// Used on lookup output such as DHCP lease files and neighbour tables. Also accepts the
+    /// short groups macOS `arp` prints, such as `0:0:5e:0:53:1`.
     #[must_use]
     pub fn appears_in(self, text: &str) -> bool {
         text.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-            .filter_map(|token| token.parse::<Mac>().ok())
+            .filter_map(|token| token.parse::<Mac>().ok().or_else(|| short_groups(token)))
             .any(|m| m == self)
     }
+}
+
+/// `0:0:5e:0:53:1`: colon-separated groups of one or two hex digits.
+fn short_groups(token: &str) -> Option<Mac> {
+    let groups: Vec<&str> = token.split(':').collect();
+    if groups.len() != 6 {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for (byte, group) in bytes.iter_mut().zip(groups) {
+        if !(1..=2).contains(&group.len()) || !group.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(group, 16).ok()?;
+    }
+    Some(Mac(bytes))
 }
 
 impl FromStr for Mac {

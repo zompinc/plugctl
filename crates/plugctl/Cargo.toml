@@ -16,6 +16,7 @@ keyring = ["dep:keyring"]
 
 [dependencies]
 async-trait = "0.1"
+crc32fast = "1.4"
 humantime = "2.4"
 kasa-core = "0.6"
 keyring = { version = "4.2", optional = true }

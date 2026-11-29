@@ -63,13 +63,30 @@ impl Route {
     /// # Errors
     ///
     /// When the lookup itself fails. Not finding the MAC is `Ok(None)`.
-    pub async fn lookup(&self, mac: Mac, brand: &dyn Brand) -> Result<Option<IpAddr>> {
+    /// A direct lookup broadcasts to `broadcast` (all of `255.255.255.255` when empty).
+    pub async fn lookup(
+        &self,
+        mac: Mac,
+        brand: &dyn Brand,
+        broadcast: &[Ipv4Addr],
+    ) -> Result<Option<IpAddr>> {
         match self {
-            Route::Direct => Ok(brand
-                .discover(Duration::from_secs(3))
-                .await?
-                .into_iter()
-                .find_map(|(m, ip)| (m == mac).then_some(ip))),
+            Route::Direct => {
+                let found = brand
+                    .discover(broadcast, Duration::from_secs(3))
+                    .await?
+                    .into_iter()
+                    .find_map(|f| (f.mac == mac).then_some(f.ip));
+                if found.is_some() {
+                    return Ok(found);
+                }
+                // Some firmware (Kasa HS103 1.1.x) answers no discovery probe at all, so fall
+                // back to this host's ARP cache, which knows the plug if anything here has
+                // talked to it recently.
+                let found = local_neighbours().await.and_then(|t| find_ip(&t, mac));
+                tracing::debug!(%mac, ?found, "looked up MAC in the local ARP cache");
+                Ok(found)
+            }
             Route::Ssh {
                 destination,
                 lookup,
@@ -108,9 +125,26 @@ impl Route {
 fn find_ip(text: &str, mac: Mac) -> Option<IpAddr> {
     text.lines().filter(|l| mac.appears_in(l)).find_map(|l| {
         l.split_whitespace()
-            .find_map(|t| t.parse::<Ipv4Addr>().ok())
+            .find_map(|t| t.trim_matches(['(', ')']).parse::<Ipv4Addr>().ok())
             .map(IpAddr::V4)
     })
+}
+
+/// This host's ARP cache as text: `arp -a` on Windows and macOS, `ip neigh` on Linux.
+async fn local_neighbours() -> Option<String> {
+    let (program, args): (&str, &[&str]) = if cfg!(target_os = "linux") {
+        ("ip", &["neigh", "show"])
+    } else {
+        ("arp", &["-a"])
+    };
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn ssh_command(destination: &str) -> Command {
@@ -224,6 +258,14 @@ mod tests {
 ";
         assert_eq!(find_ip(leases, mac), Some("192.0.2.10".parse().unwrap()));
 
+        let neigh = "192.0.2.12 dev br-iot lladdr 00:00:5e:00:53:01 REACHABLE\n";
+        assert_eq!(find_ip(neigh, mac), Some("192.0.2.12".parse().unwrap()));
+
+        // Windows `arp -a`, with dashes, and macOS, with parentheses and short groups.
+        let windows = "  192.0.2.12           00-00-5e-00-53-01     dynamic\n";
+        assert_eq!(find_ip(windows, mac), Some("192.0.2.12".parse().unwrap()));
+        let macos = "? (192.0.2.13) at 0:0:5e:0:53:1 on en0 ifscope [ethernet]\n";
+        assert_eq!(find_ip(macos, mac), Some("192.0.2.13".parse().unwrap()));
         let neigh = "192.0.2.12 dev br-iot lladdr 00:00:5e:00:53:01 REACHABLE\n";
         assert_eq!(find_ip(neigh, mac), Some("192.0.2.12".parse().unwrap()));
 

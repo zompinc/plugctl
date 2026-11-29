@@ -20,6 +20,13 @@ The opt-in test does the first check from Rust:
 PLUGCTL_TEST_PLUG=<name> cargo test --test real_plug
 ```
 
+## Discovery and adding
+
+1. `plugctl discover` (with `--broadcast <subnet broadcast>` on a multi-homed host) lists Kasa devices with the right MAC, model and protocol. Expect HS103 on firmware 1.1.x to be missing: it answers no probe.
+1. `plugctl discover --broadcast <device ip>` probes one device directly, which gets past host firewalls that drop broadcast replies.
+1. With a scratch config (`PLUGCTL_CONFIG`), `plugctl add <name> <ip>` appends an entry with the plug's MAC; adding the same name or MAC again is refused, as is `--via` with a route the config lacks.
+1. Remove `host` from a direct plug: `plugctl state <name> -v` logs the ARP-cache lookup and still reaches it.
+
 ## Refusals (nothing is switched)
 
 1. `plugctl off <protected>` and `plugctl cycle <protected>` fail with "is protected" and print nothing else first.

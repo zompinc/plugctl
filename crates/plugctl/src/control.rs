@@ -88,9 +88,15 @@ impl Controller {
     /// When a source fails, or none has a login.
     pub fn credentials(&self, brand: &str) -> Result<Credentials> {
         for source in &self.sources {
-            if let Some(c) = source.get(brand)? {
-                tracing::debug!(brand, source = source.name(), "using login");
-                return Ok(c);
+            match source.get(brand) {
+                Ok(Some(c)) => {
+                    tracing::debug!(brand, source = source.name(), "using login");
+                    return Ok(c);
+                }
+                Ok(None) => {}
+                // A keyring with no service behind it (a server without D-Bus) should not hide
+                // the other sources, nor the hint about them in the error below.
+                Err(e) => tracing::warn!(brand, source = source.name(), "{e}"),
             }
         }
         Err(Error::NoCredentials {
@@ -142,7 +148,10 @@ impl Controller {
                 Err(e) => failures.push(format!("{host}: {e}")),
             }
         }
-        match route.lookup(pc.mac, brand.as_ref()).await {
+        match route
+            .lookup(pc.mac, brand.as_ref(), &self.config.broadcast)
+            .await
+        {
             Ok(Some(ip)) if Some(ip) == tried => {}
             Ok(Some(ip)) => match self.try_plug(pc, &brand, &route, ip).await {
                 Ok(c) => return Ok(c),
@@ -401,8 +410,10 @@ mod tests {
 
     use async_trait::async_trait;
 
+    use std::net::Ipv4Addr;
+
     use super::*;
-    use crate::Mac;
+    use crate::Found;
 
     const MAC_A: &str = "00:00:5E:00:53:01";
     const MAC_B: &str = "00:00:5E:00:53:02";
@@ -448,10 +459,19 @@ mod tests {
             })?;
             Ok(Box::new(FakePlug(self.0.clone(), i)))
         }
-        async fn discover(&self, _: Duration) -> Result<Vec<(Mac, IpAddr)>> {
+        async fn discover(&self, _: &[Ipv4Addr], _: Duration) -> Result<Vec<Found>> {
+            let found = |mac: &str, ip: &str| -> Result<Found> {
+                Ok(Found {
+                    mac: mac.parse()?,
+                    ip: ip.parse().unwrap(),
+                    model: "fake".into(),
+                    alias: None,
+                    protocol: "fake".into(),
+                })
+            };
             Ok(vec![
-                (MAC_A.parse()?, "192.0.2.10".parse().unwrap()),
-                (MAC_B.parse()?, "192.0.2.11".parse().unwrap()),
+                found(MAC_A, "192.0.2.10")?,
+                found(MAC_B, "192.0.2.11")?,
             ])
         }
     }
