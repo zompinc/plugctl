@@ -13,6 +13,12 @@ TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the en
 
 Download the archive for your platform from [Releases](https://github.com/zompinc/plugctl/releases) and put `plugctl` (or `plugctl.exe`) on your `PATH`. There are static Linux builds for x86_64 and aarch64 (which also run on aarch64 OpenWrt routers), Windows x86_64, and macOS on Apple silicon and Intel. `SHA256SUMS` lists each archive's checksum.
 
+On Windows, Chocolatey installs it and puts it on `PATH` (`--pre` while releases are pre-releases; a new version appears once Chocolatey's moderators approve it):
+
+```powershell
+choco install plugctl --pre
+```
+
 Each archive and image carries a build provenance attestation, which shows that this repository's release workflow built it and from which commit:
 
 ```sh

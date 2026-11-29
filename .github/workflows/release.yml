@@ -3,13 +3,13 @@ name: Release
 # Builds plugctl for each platform and publishes a GitHub release with the archives, plus the
 # container image ghcr.io/zompinc/plugctl built from the Linux binaries. Both carry build
 # provenance: `gh attestation verify <file> -R zompinc/plugctl` (or oci://<image>) checks that
-# this workflow built them, and from which commit.
+# this workflow built them, and from which commit. The Windows build also goes to Chocolatey.
 #
 # - Run it from the Actions tab (workflow_dispatch) on master: it tags the commit with the
 #   version Nerdbank.GitVersioning calculates and publishes.
 # - Or push a tag v<version> that matches that calculated version.
-# - A pull request that changes this file or the Dockerfile builds everything but publishes
-#   nothing.
+# - A pull request that changes this file, the Dockerfile or choco/ builds everything, and
+#   installs the Chocolatey package, but publishes nothing.
 
 env:
   ACT:
@@ -21,7 +21,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [master]
-    paths: [.github/workflows/release.yml, Dockerfile, .dockerignore]
+    paths: [.github/workflows/release.yml, Dockerfile, .dockerignore, choco/**]
 
 permissions:
   contents: read
@@ -248,3 +248,67 @@ jobs:
           prerelease=; case "$VERSION" in *-*) prerelease=--prerelease;; esac
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "plugctl $VERSION" --generate-notes $prerelease *
+
+  # The Chocolatey package: packed, installed and run here, then pushed to the community
+  # repository, where each version waits for moderation before it is listed. A pull request
+  # installs from the build artifact instead of the (not yet published) release.
+  chocolatey:
+    needs: [version, build, publish]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.publish.result == 'success' || github.event_name == 'pull_request') }}
+    runs-on: windows-latest
+    env:
+      CAN_PUSH: ${{ secrets.CHOCOLATEY_PUSH_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugctl-x86_64-pc-windows-msvc
+          path: dist
+
+      - name: Pack
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $zip = Get-Item "dist/plugctl-$env:VERSION-x86_64-pc-windows-msvc.zip"
+          $url = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            ([uri]$zip.FullName).AbsoluteUri
+          } else {
+            "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION/$($zip.Name)"
+          }
+          $sum = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $script = 'choco/tools/chocolateyInstall.ps1'
+          (Get-Content $script -Raw).Replace('__URL64__', $url).Replace('__CHECKSUM64__', $sum) |
+            Set-Content $script -NoNewline
+          choco pack choco/plugctl.nuspec --version $env:VERSION --out dist
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Install and run
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          choco install plugctl --source dist --version $env:VERSION --prerelease -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $out = plugctl --version
+          $out
+          if ($out -notmatch [regex]::Escape($env:VERSION)) { exit 1 }
+          choco uninstall plugctl -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chocolatey
+          path: dist/*.nupkg
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Push
+        if: ${{ github.event_name != 'pull_request' && env.CAN_PUSH == 'true' }}
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          CHOCOLATEY_PUSH_KEY: ${{ secrets.CHOCOLATEY_PUSH_KEY }}
+        run: |
+          choco push "dist/plugctl.$env:VERSION.nupkg" --source https://push.chocolatey.org/ --api-key $env:CHOCOLATEY_PUSH_KEY
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

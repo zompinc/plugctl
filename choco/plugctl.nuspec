@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Chocolatey package. The Release workflow packs it with the release's version, and fills
+     in the download URL and checksum in tools/chocolateyInstall.ps1. -->
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>plugctl</id>
+    <version>0.0.0</version>
+    <title>plugctl</title>
+    <authors>Zomp Inc.</authors>
+    <owners>zompinc</owners>
+    <projectUrl>https://github.com/zompinc/plugctl</projectUrl>
+    <projectSourceUrl>https://github.com/zompinc/plugctl</projectSourceUrl>
+    <packageSourceUrl>https://github.com/zompinc/plugctl/tree/master/choco</packageSourceUrl>
+    <docsUrl>https://github.com/zompinc/plugctl#readme</docsUrl>
+    <bugTrackerUrl>https://github.com/zompinc/plugctl/issues</bugTrackerUrl>
+    <licenseUrl>https://github.com/zompinc/plugctl/blob/master/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <copyright>Copyright (c) 2026 Zomp Inc.</copyright>
+    <releaseNotes>https://github.com/zompinc/plugctl/releases</releaseNotes>
+    <tags>smart-plug kasa tp-link power-cycle cli</tags>
+    <summary>Switch or power-cycle smart plugs by MAC from scripts and CI.</summary>
+    <description>
+plugctl switches or power-cycles smart plugs from scripts, CI jobs and Rust, as one binary with no Python or .NET at run time. It is built for power-cycling hardware under test.
+
+- TP-Link Kasa plugs, including firmware that only accepts KLAP.
+- Plugs are identified by MAC, so a DHCP move cannot make it switch the wrong device.
+- Protected plugs refuse off and cycle without --allow-protected.
+- Each plug has a minimum off time.
+- Plugs on an isolated network are reached through an SSH tunnel.
+
+Run `plugctl --help` to start, and see the README for the config file.
+    </description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>
