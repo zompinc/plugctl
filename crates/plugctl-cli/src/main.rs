@@ -1,6 +1,7 @@
 //! `plugctl`: switch smart plugs from the command line. A thin layer over the `plugctl` library.
 
 use std::io::{BufRead, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -88,6 +89,32 @@ enum Command {
     },
     /// Print where the config file is read from.
     ConfigPath,
+    /// Find Kasa plugs on this host's own networks by broadcast.
+    Discover {
+        /// Broadcast address to probe, such as 192.0.2.255; repeatable. Defaults to the
+        /// config's `broadcast`, else 255.255.255.255.
+        #[arg(long)]
+        broadcast: Vec<Ipv4Addr>,
+        /// How long to listen for replies.
+        #[arg(long, default_value = "3s", value_parser = humantime::parse_duration)]
+        timeout: Duration,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a plug to the config: connects to it at ADDRESS and records its MAC.
+    Add {
+        /// The name to call it by.
+        name: String,
+        /// Its current IP address (see `plugctl discover`).
+        address: IpAddr,
+        /// Minimum off time for `cycle` and `off`/`on`, such as 8s.
+        #[arg(long, value_parser = humantime::parse_duration)]
+        min_off: Option<Duration>,
+        /// Refuse `off` and `cycle` without --allow-protected.
+        #[arg(long)]
+        protected: bool,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -137,6 +164,28 @@ async fn run(cli: Cli) -> Result<()> {
             password_stdin,
         } => login(&brand, username, password_stdin)?,
         Command::Logout { brand } => logout(&brand)?,
+        Command::Discover {
+            broadcast,
+            timeout,
+            json,
+        } => {
+            let config = Config::load(&path)?;
+            let targets = if broadcast.is_empty() {
+                config.broadcast.clone()
+            } else {
+                broadcast
+            };
+            discover(&config, &targets, timeout, json).await?;
+        }
+        Command::Add {
+            name,
+            address,
+            min_off,
+            protected,
+        } => {
+            let p = controller()?.connect(&address.to_string(), via).await?;
+            add(&path, &name, &p, via, min_off, protected)?;
+        }
         Command::List { json } => list(&controller()?, via, json).await?,
         Command::State { plug, json } => {
             let p = controller()?.connect(&plug, via).await?;
@@ -224,6 +273,116 @@ async fn list(controller: &Controller, via: Option<&str>, json: bool) -> Result<
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
     }
+    Ok(())
+}
+
+async fn discover(
+    config: &Config,
+    targets: &[Ipv4Addr],
+    timeout: Duration,
+    json: bool,
+) -> Result<()> {
+    let found = plugctl::brand_by_name("kasa")?
+        .discover(targets, timeout)
+        .await?;
+    let named = |mac| config.by_mac(mac).map(|p| p.name.as_str());
+    if json {
+        let rows: Vec<_> = found
+            .iter()
+            .map(|f| {
+                let mut v = serde_json::to_value(f).unwrap_or_default();
+                v["name"] = serde_json::json!(named(f.mac));
+                v
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if found.is_empty() {
+        bail!(
+            "no plugs answered; on a host with several networks, pass that network's \
+             --broadcast address"
+        );
+    }
+    for f in &found {
+        let alias = f
+            .alias
+            .as_deref()
+            .map_or_else(String::new, |a| format!(" \"{a}\""));
+        let name = named(f.mac).map_or_else(String::new, |n| format!("  [{n}]"));
+        println!(
+            "{}  {:<15}  {} {}{alias}{name}",
+            f.mac, f.ip, f.model, f.protocol
+        );
+    }
+    Ok(())
+}
+
+/// Appends a `[[plugs]]` entry as text, so the comments and layout already in the file stay.
+fn add(
+    path: &std::path::Path,
+    name: &str,
+    p: &Connected,
+    via: Option<&str>,
+    min_off: Option<Duration>,
+    protected: bool,
+) -> Result<()> {
+    let existing = Config::load(path)?;
+    if let Some(other) = existing.find(name) {
+        bail!(
+            "a plug named {:?} is already in {}",
+            other.name,
+            path.display()
+        );
+    }
+    if let Some(other) = existing.by_mac(p.info.mac) {
+        bail!(
+            "{} is already in the config as {:?}",
+            p.info.mac,
+            other.name
+        );
+    }
+    if let Some(v) = via
+        && !existing.routes.contains_key(v)
+    {
+        bail!("--via {v:?} is not a route in the config; add it under [routes] first");
+    }
+
+    let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
+    let mut lines = vec![
+        String::new(),
+        "[[plugs]]".to_owned(),
+        format!("name = {}", quote(name)),
+        format!("mac = \"{}\"", p.info.mac),
+        format!("host = \"{}\"", p.target.ip()),
+    ];
+    if let Some(v) = via {
+        lines.push(format!("route = {}", quote(v)));
+    }
+    if let Some(d) = min_off {
+        lines.push(format!("min_off = \"{}\"", humantime::format_duration(d)));
+    }
+    if protected {
+        lines.push("protected = true".to_owned());
+    }
+    lines.push(String::new());
+
+    let mut text = std::fs::read_to_string(path).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text += &lines.join("\n");
+    Config::parse(&text).map_err(|e| anyhow::anyhow!("the new entry would not parse: {e}"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    println!(
+        "Added {name} ({}, \"{}\") to {}",
+        p.info.mac,
+        p.info.alias,
+        path.display()
+    );
     Ok(())
 }
 

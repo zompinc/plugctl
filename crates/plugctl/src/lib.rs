@@ -32,5 +32,5 @@ pub use credentials::{CredentialSource, Credentials, EnvCredentials, default_sou
 pub use error::{Error, Result};
 pub use mac::Mac;
 pub use off_log::OffLog;
-pub use plug::{Brand, Plug, PlugInfo, brand_by_name};
+pub use plug::{Brand, Found, Plug, PlugInfo, brand_by_name};
 pub use route::{DEFAULT_LOOKUP, Endpoint, Route};

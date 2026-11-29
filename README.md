@@ -1,6 +1,6 @@
 # plugctl
 
-Switch smart plugs from the command line or from Rust: one binary, no Python or .NET at run time.
+Switch or power-cycle smart plugs from scripts, CI jobs and Rust: one binary, no Python or .NET at run time. Built for power-cycling hardware under test, where switching the wrong plug, or switching it back on too soon, is the thing to avoid.
 
 TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the encrypted HTTP protocol that needs the TP-Link account login). Other brands can be added behind the same `Brand` and `Plug` traits.
 
@@ -8,6 +8,10 @@ TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the en
 - **Protected** plugs refuse `off` and `cycle` without `--allow-protected`, however they are addressed.
 - Each plug has a **minimum off time**: `cycle` uses it by default and refuses anything shorter, and an `on` soon after plugctl's own `off` waits out the rest.
 - Plugs on an isolated network are reached through an **SSH tunnel** on a host that can see them.
+
+## Install
+
+Download the archive for your platform from [Releases](https://github.com/zompinc/plugctl/releases) and put `plugctl` (or `plugctl.exe`) on your `PATH`. There are static Linux builds for x86_64 and aarch64 (which also run on aarch64 OpenWrt routers), Windows x86_64, and macOS on Apple silicon and Intel. `SHA256SUMS` lists each archive's checksum.
 
 ## Build
 
@@ -29,6 +33,8 @@ cargo build --release --no-default-features
 ```sh
 plugctl config-path          # where the config is read from
 plugctl login                # save the TP-Link account login in the OS keyring
+plugctl discover             # find Kasa devices on this network: MAC, IP, model, protocol
+plugctl add bench 192.0.2.40 --min-off 8s    # connect, read its MAC, add it to the config
 plugctl list                 # every configured plug: on/off, model, MAC, address
 plugctl state bench          # one plug; --json for scripts
 plugctl on bench
@@ -65,7 +71,16 @@ min_off = "30s"
 protected = true
 ```
 
-`host` is an optional address to try first. Without it, or when it answers with another MAC, plugctl looks the MAC up: through an SSH route it reads the DHCP leases and neighbour table on that host (override with `lookup`), and directly it sends a Kasa discovery broadcast.
+`plugctl add <name> <ip>` writes an entry for you (add `--via <route>`, `--min-off` and `--protected` as needed), appending to the file so its comments stay.
+
+`host` is an optional address to try first. Without it, or when it answers with another MAC, plugctl looks the MAC up: through an SSH route it reads the DHCP leases and neighbour table on that host (override with `lookup`); directly, it sends a Kasa discovery broadcast and then checks this host's ARP cache.
+
+### Discovery
+
+`plugctl discover` sends both Kasa probes: the legacy one on UDP 9999 and the current one on 20002, which KLAP devices answer. Two things can hide devices from it:
+
+- **Firmware that does not answer.** Kasa HS103 on firmware 1.1.x answers neither probe. Find its IP in your router or the Kasa app and use `plugctl add`. A configured plug like this is still found by MAC through the ARP cache or the router's leases.
+- **A firewall on the host.** Replies to a broadcast come from each device's own address, so connection tracking does not match them and a host firewall that drops unsolicited input drops them too. On a host with several networks (a router), also pass that network's broadcast address, such as `--broadcast 192.0.2.255`, or set `broadcast = ["192.0.2.255"]` at the top of the config. On OpenWrt, a rule accepting UDP from source ports 9999 and 20002 on that zone lets the replies in.
 
 ## Login
 
@@ -79,7 +94,7 @@ Tried in this order:
 
 When the plugs sit on a network this machine cannot route to (an IoT VLAN, say), give them a route with an SSH destination that can. Each command opens `ssh -N -L` to the plug's port for as long as it runs, so the SSH host needs nothing installed, but it must accept key authentication without a prompt (`BatchMode=yes`). The system `ssh` client is used, so `~/.ssh/config` aliases and keys work as usual.
 
-The other option is to run plugctl on a host that is on that network, such as the router itself, and call it there over SSH. Build it for the host's target (for example `--target aarch64-unknown-linux-musl` with `--no-default-features`) and pass the login through the environment. This mode has not been tried on a router yet.
+The other option is to run plugctl on a host that is on that network, such as the router itself, and call it there over SSH. The static aarch64 Linux build runs on aarch64 OpenWrt routers (tested on one). Pass the login through the environment or the `_FILE` variables, since a router has no keyring.
 
 ## Library
 

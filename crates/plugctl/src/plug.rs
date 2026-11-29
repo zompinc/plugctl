@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +24,21 @@ pub struct PlugInfo {
     pub firmware: String,
     /// Wi-Fi signal strength in dBm, when the device says.
     pub rssi: Option<i32>,
+}
+
+/// A plug that answered a discovery broadcast.
+#[derive(Clone, Debug, Serialize)]
+pub struct Found {
+    /// Hardware address.
+    pub mac: Mac,
+    /// Where it answered from.
+    pub ip: IpAddr,
+    /// Model, as the device reports it.
+    pub model: String,
+    /// The name set in the vendor's app, when the reply carries it.
+    pub alias: Option<String>,
+    /// How it wants to be spoken to, such as `KLAP` or `XOR`.
+    pub protocol: String,
 }
 
 /// One connected plug. A trait object (`Box<dyn Plug>`) plays the role of an interface reference
@@ -58,8 +73,9 @@ pub trait Brand: Send + Sync {
         credentials: Option<&Credentials>,
     ) -> Result<Box<dyn Plug>>;
 
-    /// Finds plugs of this brand on the networks this host is directly attached to.
-    async fn discover(&self, timeout: Duration) -> Result<Vec<(Mac, IpAddr)>>;
+    /// Finds plugs of this brand by broadcasting to each address in `broadcast` (such as
+    /// `255.255.255.255`, or a subnet's own broadcast address on a host with several networks).
+    async fn discover(&self, broadcast: &[Ipv4Addr], timeout: Duration) -> Result<Vec<Found>>;
 }
 
 /// The brand named in a config file.

@@ -31,6 +31,8 @@ plugctl = { path = "../plugctl", default-features = false }
 rpassword = "7.5"
 # JSON output for --json.
 serde_json = "1.0"
+# Quotes names when `plugctl add` writes a config entry.
+toml = "1.2"
 # The async runtime the library's network and process I/O runs on.
 tokio = { version = "1.54", features = ["rt", "macros"] }
 # Log output for -v.

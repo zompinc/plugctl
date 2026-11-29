@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +22,10 @@ use crate::{Error, Mac, Result, Route};
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Broadcast addresses for finding plugs on this host's own networks; `255.255.255.255`
+    /// when empty. Set a subnet's broadcast address on a host with several networks.
+    #[serde(default)]
+    pub broadcast: Vec<Ipv4Addr>,
     /// Named ways to reach isolated networks.
     #[serde(default)]
     pub routes: BTreeMap<String, RouteConfig>,
