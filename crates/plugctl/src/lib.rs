@@ -11,6 +11,7 @@
 //! - [`Config`]: the plugs this machine knows about, identified by MAC address, with a
 //!   per-plug minimum off time and a protected flag.
 //! - [`OffLog`]: when plugctl last switched each plug off, so `on` can wait out `min_off`.
+//! - [`Locks`]: a per-plug lock, so two jobs on one machine cannot switch a plug at once.
 //! - [`Controller`]: ties them together. It finds a plug, checks that the device answering is the
 //!   one with the configured MAC, and refuses to switch a protected plug off unless told to.
 
@@ -19,6 +20,7 @@ mod control;
 mod credentials;
 mod error;
 pub mod kasa;
+mod lock;
 mod mac;
 mod off_log;
 mod plug;
@@ -30,6 +32,7 @@ pub use control::{Connected, Controller, CycleOptions, DEFAULT_OFF, SwitchOption
 pub use credentials::KeyringCredentials;
 pub use credentials::{CredentialSource, Credentials, EnvCredentials, default_sources};
 pub use error::{Error, Result};
+pub use lock::{HELD_ENV, Locks, PlugLock};
 pub use mac::Mac;
 pub use off_log::OffLog;
 pub use plug::{Brand, Found, Plug, PlugInfo, brand_by_name};

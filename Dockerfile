@@ -19,10 +19,12 @@ RUN apk add --no-cache openssh-client \
 ARG TARGETARCH
 COPY --chmod=755 bin/${TARGETARCH}/plugctl /usr/local/bin/plugctl
 
-# One volume for the config and the off-time log, so an `on` after a separate `off` still
-# waits out min_off. The keyring is not available here; logins come from the environment.
+# One volume for the config, the off-time log and the plug locks, so an `on` after a
+# separate `off` still waits out min_off, and containers sharing it share the locks. The
+# keyring is not available here; logins come from the environment.
 ENV PLUGCTL_CONFIG=/config/config.toml \
-  PLUGCTL_OFF_LOG=/config/off-times.json
+  PLUGCTL_OFF_LOG=/config/off-times.json \
+  PLUGCTL_LOCK_DIR=/config/locks
 VOLUME /config
 
 # uid 1000 matches the usual first user on a Linux host, so a bind-mounted ~/.ssh and

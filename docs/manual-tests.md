@@ -36,6 +36,15 @@ After changing the Dockerfile or the image job, with an image built from the rel
 1. With a config and login files mounted at `/config`, `docker run --rm --network host ... state <name>` reaches a plug directly on a Linux host.
 1. With keys and `known_hosts` in `/home/plugctl/.ssh`, `state <name>` reaches a plug behind an SSH route.
 
+## Locks
+
+With a scratch `PLUGCTL_LOCK_DIR`, on a plug that is already on (so `on` switches nothing):
+
+1. `plugctl lock <name> --holder test -- plugctl on <name>` succeeds: the call inside the lock switches as usual.
+1. `plugctl lock <name> -- sh -c 'exit 7'` exits with 7.
+1. While `plugctl lock <name> --holder test -- sleep 10` runs, `plugctl on <name>` fails with "is locked by test since", and `plugctl on <name> --wait-lock 30s` waits for it, then succeeds.
+1. `state --json` has `on_since` while the plug is on.
+
 ## Refusals (nothing is switched)
 
 1. `plugctl off <protected>` and `plugctl cycle <protected>` fail with "is protected" and print nothing else first.

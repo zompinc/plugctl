@@ -2,12 +2,15 @@
 
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use plugctl::{Config, Connected, Controller, Credentials, CycleOptions, PlugInfo, SwitchOptions};
+use plugctl::{
+    Config, Connected, Controller, Credentials, CycleOptions, HELD_ENV, Locks, Mac, PlugInfo,
+    SwitchOptions,
+};
 
 #[derive(Parser)]
 #[command(name = "plugctl", version = env!("PLUGCTL_VERSION"), about)]
@@ -24,6 +27,15 @@ struct Cli {
     /// Log what is happening to stderr (-vv for more).
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     verbose: u8,
+
+    /// When another job holds the plug's lock, wait this long for it (such as 5m) instead of
+    /// failing at once.
+    #[arg(long, global = true, default_value = "0s", value_parser = humantime::parse_duration)]
+    wait_lock: Duration,
+
+    /// Who takes the plug's lock, as other jobs see it; defaults to this process and host.
+    #[arg(long, global = true, env = "PLUGCTL_HOLDER")]
+    holder: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -68,6 +80,16 @@ enum Command {
         /// Cycle it even if the config marks it protected.
         #[arg(long)]
         allow_protected: bool,
+    },
+    /// Hold a plug's lock while COMMAND runs, so no other job switches it meanwhile.
+    ///
+    /// plugctl calls inside COMMAND switch the plug as usual. Exits with COMMAND's status.
+    Lock {
+        /// Config name or MAC.
+        plug: String,
+        /// The command to run, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
     /// Save a brand's cloud login (the account the plugs were set up with) in the OS keyring.
     Login {
@@ -147,7 +169,7 @@ async fn run(cli: Cli) -> Result<()> {
         None => Config::default_path().context("no config directory on this system")?,
     };
     let via = cli.via.as_deref();
-    let controller = || -> Result<Controller> { Ok(Controller::new(Config::load(&path)?)) };
+    let controller = || make_controller(&path, cli.holder.as_deref(), cli.wait_lock);
 
     match cli.command {
         Command::ConfigPath => {
@@ -197,6 +219,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::On { plug } => {
             let mut p = controller()?.connect(&plug, via).await?;
+            p.lock().await?;
             if let Some(wait) = p.on_wait() {
                 println!(
                     "{}: switched off recently; waiting {} to honour min_off",
@@ -223,24 +246,71 @@ async fn run(cli: Cli) -> Result<()> {
             off,
             allow_protected,
         } => {
-            let mut p = controller()?.connect(&plug, via).await?;
             let opts = CycleOptions {
                 off_for: off,
                 allow_protected,
             };
-            // Check up front, so a refusal comes before anything is switched.
-            let off_for = p.plan_cycle(opts)?;
-            println!(
-                "{}: off for {}",
-                p.name,
-                humantime::format_duration(off_for)
-            );
-            std::io::stdout().flush()?;
-            p.cycle(opts).await?;
-            print_state(&p);
+            cycle(controller()?.connect(&plug, via).await?, opts).await?;
+        }
+        Command::Lock { plug, command } => {
+            let controller = controller()?;
+            std::process::exit(hold_lock(&controller, &plug, &command).await?);
         }
     }
     Ok(())
+}
+
+async fn cycle(mut p: Connected, opts: CycleOptions) -> Result<()> {
+    // Check up front, so a refusal comes before anything is switched.
+    let off_for = p.plan_cycle(opts)?;
+    p.lock().await?;
+    println!(
+        "{}: off for {}",
+        p.name,
+        humantime::format_duration(off_for)
+    );
+    std::io::stdout().flush()?;
+    p.cycle(opts).await?;
+    print_state(&p);
+    Ok(())
+}
+
+fn make_controller(path: &Path, holder: Option<&str>, wait_lock: Duration) -> Result<Controller> {
+    let c = Controller::new(Config::load(path)?).with_lock_wait(wait_lock);
+    Ok(match holder {
+        Some(h) => c.with_locks(Locks::default_dir().map(|d| Locks::new(d, h))),
+        None => c,
+    })
+}
+
+/// Takes `key`'s lock, runs `command` with the MAC added to [`HELD_ENV`], and returns its exit
+/// code. No connection is made: the lock is by MAC, which the config already knows.
+async fn hold_lock(controller: &Controller, key: &str, command: &[String]) -> Result<i32> {
+    let (name, mac) = if let Some(pc) = controller.config().find(key) {
+        (pc.name.clone(), pc.mac)
+    } else {
+        let mac: Mac = key.parse().with_context(|| {
+            format!("{key:?} is not a configured plug or a MAC; lock takes one of those")
+        })?;
+        (mac.to_string(), mac)
+    };
+    let locks = controller
+        .locks()
+        .context("no local data directory for plug locks; set PLUGCTL_LOCK_DIR")?;
+    let lock = locks.acquire(mac, &name, controller.lock_wait()).await?;
+    let held = match std::env::var(HELD_ENV) {
+        Ok(v) if !v.is_empty() => format!("{v},{mac}"),
+        _ => mac.to_string(),
+    };
+    let (program, args) = command.split_first().context("no command to run")?;
+    let status = std::process::Command::new(program)
+        .args(args)
+        .env(HELD_ENV, held)
+        .status()
+        .with_context(|| format!("running {program}"));
+    drop(lock);
+    // A command killed by a signal has no code; report it as a failure.
+    Ok(status?.code().unwrap_or(1))
 }
 
 async fn list(controller: &Controller, via: Option<&str>, json: bool) -> Result<()> {
@@ -404,6 +474,8 @@ fn describe(p: &Connected) -> serde_json::Value {
         "mac": mac,
         "address": p.target.ip(),
         "on_for_secs": on_for.map(|d| d.as_secs()),
+        "on_since": on_for.and_then(|d| std::time::SystemTime::now().checked_sub(d))
+            .map(|t| humantime::format_rfc3339_seconds(t).to_string()),
         "firmware": firmware,
         "rssi": rssi,
         "protected": p.config.as_ref().is_some_and(|c| c.protected),
