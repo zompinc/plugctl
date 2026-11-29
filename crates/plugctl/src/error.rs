@@ -98,6 +98,15 @@ pub enum Error {
         wanted_on: bool,
     },
 
+    /// Another job holds the plug's lock.
+    #[error("plug {name} is locked by {holder}; wait for it with --wait-lock")]
+    Locked {
+        /// The plug's configured name.
+        name: String,
+        /// Who holds it, and since when, as the holder recorded it.
+        holder: String,
+    },
+
     /// A MAC address string did not parse.
     #[error("not a MAC address: {0:?}")]
     BadMac(String),

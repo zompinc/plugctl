@@ -7,6 +7,7 @@ TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the en
 - Plugs are identified by **MAC**, so a DHCP move cannot make it switch the wrong device: the MAC the plug reports is checked before anything is sent.
 - **Protected** plugs refuse `off` and `cycle` without `--allow-protected`, however they are addressed.
 - Each plug has a **minimum off time**: `cycle` uses it by default and refuses anything shorter, and an `on` soon after plugctl's own `off` waits out the rest.
+- Each plug has a **lock**, so two jobs on one machine never switch it at once, and a test run can hold it throughout.
 - Plugs on an isolated network are reached through an **SSH tunnel** on a host that can see them.
 
 ## Install
@@ -37,6 +38,8 @@ docker run --rm --network host -v ~/.config/plugctl:/config \
   -e KASA_USERNAME -e KASA_PASSWORD \
   ghcr.io/zompinc/plugctl:<version> state bench
 ```
+
+Plug locks are kept in `/config/locks`, so containers sharing the `/config` volume also share the locks.
 
 - `--network host` is what lets discovery broadcasts and direct connections reach the plugs. It works on a Linux host; Docker Desktop on Windows and macOS runs containers in a VM that may not see the plugs' network, so use an SSH route or the native binary there.
 - For [Docker secrets](https://docs.docker.com/engine/swarm/secrets/) or other mounted files, set `PLUGCTL_KASA_USERNAME_FILE` and `PLUGCTL_KASA_PASSWORD_FILE` to their paths instead.
@@ -70,6 +73,7 @@ plugctl on bench
 plugctl off bench
 plugctl cycle bench          # off for the plug's min_off (or 5 s), then on
 plugctl cycle bench --off 20s
+plugctl lock bench -- ./run-tests.sh         # no other job switches bench until this ends
 ```
 
 A plug can be named by its config name, its MAC, or an IP address. `--via <route>` sends a request through a configured route (or a raw SSH destination). A plug given by IP still gets the rules of whichever configured plug has its MAC.
@@ -77,6 +81,12 @@ A plug can be named by its config name, its MAC, or an IP address. `--via <route
 Exit status is 0 on success and 1 on any failure, with the reason on stderr. `cycle` retries switching back on with a fresh connection, and says plainly if the plug was left off.
 
 `min_off` holds for a separate `off` and `on` too: plugctl records when it switches a plug off (`plugctl/off-times.json` in the user's local data directory, or wherever `PLUGCTL_OFF_LOG` points), and an `on` within `min_off` of that waits out the rest first. A plug switched off by the app or its button has no record, and is not waited on.
+
+### Locks
+
+`on`, `off` and `cycle` take the plug's lock first. When another job holds it, they fail at once with who holds it and since when, or wait for it with `--wait-lock 5m`. `plugctl lock <plug> -- <command>` holds it while the command runs, for a test run that cycles the plug and then needs it left alone; plugctl calls inside the command switch the plug as usual, and `lock` exits with the command's status. Name the holder with `--holder` or `PLUGCTL_HOLDER`; it defaults to the process ID and host.
+
+The lock is the operating system's file lock on a file in `plugctl/locks` in the user's local data directory (or `PLUGCTL_LOCK_DIR`), so it is released when the process ends, even if it crashes. It covers jobs on one machine, run as users who share that directory: two machines switching the same plug do not see each other's locks.
 
 ## Config
 

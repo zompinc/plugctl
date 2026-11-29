@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    Brand, Config, CredentialSource, Credentials, EnvCredentials, Error, OffLog, Plug, PlugConfig,
-    PlugInfo, Result, Route, brand_by_name, default_sources,
+    Brand, Config, CredentialSource, Credentials, EnvCredentials, Error, Locks, OffLog, Plug,
+    PlugConfig, PlugInfo, PlugLock, Result, Route, brand_by_name, default_sources,
 };
 
 /// How long `cycle` keeps a plug off when neither the caller nor the config says.
@@ -21,6 +21,8 @@ pub struct Controller {
     sources: Vec<Box<dyn CredentialSource>>,
     brands: Box<BrandFactory>,
     off_log: Option<OffLog>,
+    locks: Option<Locks>,
+    lock_wait: Duration,
 }
 
 /// Options for [`Connected::set`].
@@ -48,7 +50,36 @@ impl Controller {
             sources: default_sources(),
             brands: Box::new(brand_by_name),
             off_log: OffLog::default_path().map(OffLog::new),
+            locks: Locks::default_dir().map(|d| Locks::new(d, Locks::default_holder())),
+            lock_wait: Duration::ZERO,
         }
+    }
+
+    /// Replaces where plug locks are kept and who takes them; `None` turns locking off.
+    #[must_use]
+    pub fn with_locks(mut self, locks: Option<Locks>) -> Self {
+        self.locks = locks;
+        self
+    }
+
+    /// How long switching waits for another job's lock on the plug before failing; by default
+    /// it fails at once.
+    #[must_use]
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
+    /// Where plug locks are kept, unless locking is off.
+    #[must_use]
+    pub fn locks(&self) -> Option<&Locks> {
+        self.locks.as_ref()
+    }
+
+    /// How long switching waits for another job's lock.
+    #[must_use]
+    pub fn lock_wait(&self) -> Duration {
+        self.lock_wait
     }
 
     /// Replaces where off times are recorded; `None` turns waiting out `min_off` on `on` off.
@@ -215,6 +246,9 @@ impl Controller {
             route,
             credentials,
             off_log: self.off_log.clone(),
+            locks: self.locks.clone(),
+            lock_wait: self.lock_wait,
+            lock: None,
         })
     }
 }
@@ -244,9 +278,41 @@ pub struct Connected {
     route: Route,
     credentials: Option<Credentials>,
     off_log: Option<OffLog>,
+    locks: Option<Locks>,
+    lock_wait: Duration,
+    // Held from the first switch until this is dropped.
+    lock: Option<PlugLock>,
 }
 
 impl Connected {
+    /// Takes the plug's lock, if it is not held already: by this connection, or by an
+    /// enclosing `plugctl lock` (see [`crate::HELD_ENV`]). Switching takes it anyway; call this
+    /// first to hold it across several switches, or to know about any wait before it starts.
+    /// After waiting for another holder, it reconnects and reads the plug's state again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Locked`] when another job still holds it after the controller's lock wait.
+    pub async fn lock(&mut self) -> Result<()> {
+        if self.lock.is_some() || Locks::held_by_parent(self.info.mac) {
+            return Ok(());
+        }
+        let Some(locks) = &self.locks else {
+            return Ok(());
+        };
+        let lock = locks
+            .acquire(self.info.mac, &self.name, self.lock_wait)
+            .await?;
+        let waited = lock.waited();
+        self.lock = Some(lock);
+        if waited {
+            // The other job may have switched it, and this session may have gone stale.
+            self.reconnect().await?;
+            self.refresh().await?;
+        }
+        Ok(())
+    }
+
     fn protected(&self) -> bool {
         self.config.as_ref().is_some_and(|c| c.protected)
     }
@@ -278,6 +344,7 @@ impl Connected {
         if !on && self.protected() && !opts.allow_protected {
             return Err(Error::Protected(self.name.clone()));
         }
+        self.lock().await?;
         if on && let Some(wait) = self.on_wait() {
             tracing::info!(plug = %self.name, secs = wait.as_secs_f32(), "waiting out min_off");
             tokio::time::sleep(wait).await;
@@ -354,6 +421,7 @@ impl Connected {
     /// cannot be switched. If it went off but could not be switched back on, the error says so.
     pub async fn cycle(&mut self, opts: CycleOptions) -> Result<Duration> {
         let off_for = self.plan_cycle(opts)?;
+        self.lock().await?;
         self.set(
             false,
             SwitchOptions {
@@ -513,8 +581,36 @@ mod tests {
         let c = Controller::new(Config::parse(config).unwrap())
             .with_credential_sources(Vec::new())
             .with_off_log(None)
+            .with_locks(Some(Locks::new(lock_dir(), "test")))
             .with_brands(move |_| Ok(brand.clone()));
         (c, lan)
+    }
+
+    /// A lock directory of its own for each test, since tests run in parallel.
+    fn lock_dir() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("plugctl-test-locks-{}-{n}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn a_locked_plug_is_not_switched() {
+        let (c, lan) = controller(CONFIG);
+        let mut first = c.connect("bench", None).await.unwrap();
+        first.lock().await.unwrap();
+        let mut second = c.connect("bench", None).await.unwrap();
+        let err = second
+            .set(false, SwitchOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Locked { .. }), "{err}");
+        assert!(lan.switches.lock().unwrap().is_empty());
+
+        // The holder itself switches freely, and the next job gets the lock once it is done.
+        first.set(false, SwitchOptions::default()).await.unwrap();
+        drop(first);
+        second.set(true, SwitchOptions::default()).await.unwrap();
+        assert_eq!(*lan.switches.lock().unwrap(), [(0, false), (0, true)]);
     }
 
     const CONFIG: &str = r#"
@@ -608,6 +704,8 @@ protected = true
         let c = c.with_off_log(Some(OffLog::new(&path)));
         let mut p = c.connect("bench", None).await.unwrap();
         p.set(false, SwitchOptions::default()).await.unwrap();
+        // Lets go of the lock, as the `plugctl off` process ending would.
+        drop(p);
 
         // A new connection, as a second `plugctl on` would make.
         let mut p = c.connect("bench", None).await.unwrap();
