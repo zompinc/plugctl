@@ -52,6 +52,12 @@ pub trait Plug: Send + Sync {
 
     /// Closes (`true`) or opens (`false`) the relay.
     async fn set_on(&self, on: bool) -> Result<()>;
+
+    /// The power drawn through it now, in watts, for a device with a power meter; `None` for one
+    /// without.
+    async fn power(&self) -> Result<Option<f64>> {
+        Ok(None)
+    }
 }
 
 /// A family of plugs that share a protocol: how to reach one and how to find them.

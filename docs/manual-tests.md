@@ -45,6 +45,14 @@ With a scratch `PLUGCTL_LOCK_DIR`, on a plug that is already on (so `on` switche
 1. While `plugctl lock <name> --holder test -- sleep 10` runs, `plugctl on <name>` fails with "is locked by test since", and `plugctl on <name> --wait-lock 30s` waits for it, then succeeds.
 1. `state --json` has `on_since` while the plug is on.
 
+## Power
+
+On a device with a power meter:
+
+1. `plugctl state <name>` shows watts, and `--json` has `power_w`; on a plug without one, neither appears and `plugctl wait <name> --above 1W` fails with "has no power meter".
+1. With the load off or idle, `plugctl wait <name> --below 1W --for 2s` succeeds after about 2 s, and `--above 1W --timeout 3s` fails with the last reading.
+1. After `plugctl cycle <name>`, `plugctl wait <name> --above <idle draw> --for 5s` succeeds once the load is up.
+
 ## Refusals (nothing is switched)
 
 1. `plugctl off <protected>` and `plugctl cycle <protected>` fail with "is protected" and print nothing else first.
