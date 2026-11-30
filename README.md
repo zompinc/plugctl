@@ -2,7 +2,7 @@
 
 Switch or power-cycle smart plugs from scripts, CI jobs and Rust: one binary, no Python or .NET at run time. Built for power-cycling hardware under test, where switching the wrong plug, or switching it back on too soon, is the thing to avoid.
 
-TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the encrypted HTTP protocol that needs the TP-Link account login). Kasa bulbs work too, for on, off, state and cycle only: no brightness or colour. Other brands can be added behind the same `Brand` and `Plug` traits.
+TP-Link Kasa plugs come first, including firmware that only accepts KLAP (the encrypted HTTP protocol that needs the TP-Link account login). Kasa bulbs work too, for on, off, state and cycle only: no brightness or colour. So do the outlets of Kasa power strips (HS300, KP303, KP400, HS107), one at a time. Other brands can be added behind the same `Brand` and `Plug` traits.
 
 - Plugs are identified by **MAC**, so a DHCP move cannot make it switch the wrong device: the MAC the plug reports is checked before anything is sent.
 - **Protected** plugs refuse `off` and `cycle` without `--allow-protected`, however they are addressed.
@@ -75,6 +75,7 @@ plugctl cycle bench          # off for the plug's min_off (or 5 s), then on
 plugctl cycle bench --off 20s
 plugctl lock bench -- ./run-tests.sh         # no other job switches bench until this ends
 plugctl wait bench --above 2W --for 5s       # on plugs with a power meter: wait for the load to draw
+plugctl cycle strip#2        # one outlet of a power strip
 ```
 
 A plug can be named by its config name, its MAC, or an IP address. `--via <route>` sends a request through a configured route (or a raw SSH destination). A plug given by IP still gets the rules of whichever configured plug has its MAC.
@@ -83,9 +84,15 @@ Exit status is 0 on success and 1 on any failure, with the reason on stderr. `cy
 
 `min_off` holds for a separate `off` and `on` too: plugctl records when it switches a plug off (`plugctl/off-times.json` in the user's local data directory, or wherever `PLUGCTL_OFF_LOG` points), and an `on` within `min_off` of that waits out the rest first. A plug switched off by the app or its button has no record, and is not waited on.
 
+### Power strips
+
+`plugctl state <strip>` lists the outlets. Each outlet is switched on its own, as `<strip>#N` with N counting from 1 as the Kasa app numbers them (`<mac>#N` and `<ip>#N` work too); `on`, `off` and `cycle` refuse the whole strip, so a slip cannot cut every outlet at once. Each outlet has its own lock, `min_off` record and, on an HS300, power reading, so jobs on different outlets do not wait on each other.
+
+An outlet takes the strip entry's rules (route, `min_off`, `protected`) unless it has an entry of its own, with the strip's MAC and `outlet = N`, which `plugctl add <name> <ip> --outlet N` writes. Its own entry also names it: `plugctl cycle pi` rather than `plugctl cycle strip#1`.
+
 ### Power
 
-On devices with a power meter (Kasa KP115, KP125 and HS110 plugs, and Kasa bulbs such as the KL125), `state` shows the draw in watts (`power_w` in `--json`). `plugctl wait <plug> --above 2W` waits until it is over that, which after a `cycle` tells a load that came back up from one that did not; `--below` waits for it to go idle. `--for 5s` makes the level hold that long without a break, so a spike at power-on does not count, and `--timeout` (60 s by default) bounds the wait, after which it exits 1 with the last reading. A plug without a meter fails at once.
+On devices with a power meter (Kasa KP115, KP125 and HS110 plugs, HS300 strip outlets, and Kasa bulbs such as the KL125), `state` shows the draw in watts (`power_w` in `--json`). `plugctl wait <plug> --above 2W` waits until it is over that, which after a `cycle` tells a load that came back up from one that did not; `--below` waits for it to go idle. `--for 5s` makes the level hold that long without a break, so a spike at power-on does not count, and `--timeout` (60 s by default) bounds the wait, after which it exits 1 with the last reading. A plug without a meter fails at once.
 
 ### Locks
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use plugctl::{
-    Config, Connected, Controller, Credentials, CycleOptions, HELD_ENV, Locks, Mac, PlugInfo,
+    Config, Connected, Controller, Credentials, CycleOptions, HELD_ENV, Locks, PlugId, PlugInfo,
     PowerCondition, PowerWait, SwitchOptions,
 };
 
@@ -51,7 +51,7 @@ enum Command {
     },
     /// Show whether a plug is on.
     State {
-        /// Config name, MAC or IP address.
+        /// Config name, MAC or IP address; NAME#N for outlet N of a power strip.
         plug: String,
         /// Print JSON instead of text.
         #[arg(long)]
@@ -59,12 +59,12 @@ enum Command {
     },
     /// Switch a plug on.
     On {
-        /// Config name, MAC or IP address.
+        /// Config name, MAC or IP address; NAME#N for outlet N of a power strip.
         plug: String,
     },
     /// Switch a plug off.
     Off {
-        /// Config name, MAC or IP address.
+        /// Config name, MAC or IP address; NAME#N for outlet N of a power strip.
         plug: String,
         /// Switch it off even if the config marks it protected.
         #[arg(long)]
@@ -72,7 +72,7 @@ enum Command {
     },
     /// Switch a plug off, wait, and switch it back on.
     Cycle {
-        /// Config name, MAC or IP address.
+        /// Config name, MAC or IP address; NAME#N for outlet N of a power strip.
         plug: String,
         /// How long to stay off, such as 10s or 1m; at least the plug's `min_off`.
         #[arg(long, value_parser = humantime::parse_duration)]
@@ -90,7 +90,7 @@ enum Command {
     ///
     /// plugctl calls inside COMMAND switch the plug as usual. Exits with COMMAND's status.
     Lock {
-        /// Config name or MAC.
+        /// Config name or MAC; NAME#N for outlet N of a power strip.
         plug: String,
         /// The command to run, after `--`.
         #[arg(last = true, required = true)]
@@ -135,6 +135,9 @@ enum Command {
         name: String,
         /// Its current IP address (see `plugctl discover`).
         address: IpAddr,
+        /// Add one outlet of a power strip, counting from 1, rather than the whole strip.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
+        outlet: Option<u8>,
         /// Minimum off time for `cycle` and `off`/`on`, such as 8s.
         #[arg(long, value_parser = humantime::parse_duration)]
         min_off: Option<Duration>,
@@ -147,7 +150,7 @@ enum Command {
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("level").required(true).args(["above", "below"])))]
 struct WaitArgs {
-    /// Config name, MAC or IP address.
+    /// Config name, MAC or IP address; NAME#N for outlet N of a power strip.
     plug: String,
     /// Wait for more than this, such as 2W or 500mW.
     #[arg(long, value_parser = parse_watts)]
@@ -229,24 +232,17 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Add {
             name,
             address,
+            outlet,
             min_off,
             protected,
         } => {
-            let p = controller()?.connect(&address.to_string(), via).await?;
+            let key = outlet.map_or_else(|| address.to_string(), |n| format!("{address}#{n}"));
+            let p = controller()?.connect(&key, via).await?;
             add(&path, &name, &p, via, min_off, protected)?;
         }
         Command::List { json } => list(&controller()?, via, json).await?,
         Command::State { plug, json } => {
-            let p = controller()?.connect(&plug, via).await?;
-            // A plug without a meter just has no reading; that is not a failure here.
-            let power = p.power().await.ok();
-            if json {
-                let mut v = describe(&p);
-                v["power_w"] = serde_json::json!(power);
-                println!("{}", serde_json::to_string_pretty(&v)?);
-            } else {
-                print_state_with(&p, power);
-            }
+            state(&controller()?.connect(&plug, via).await?, json).await?;
         }
         Command::On { plug } => {
             let mut p = controller()?.connect(&plug, via).await?;
@@ -310,6 +306,19 @@ async fn wait(controller: Controller, via: Option<&str>, args: WaitArgs) -> Resu
     Ok(())
 }
 
+async fn state(p: &Connected, json: bool) -> Result<()> {
+    // A plug without a meter just has no reading; that is not a failure here.
+    let power = p.power().await.ok();
+    if json {
+        let mut v = describe(p);
+        v["power_w"] = serde_json::json!(power);
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        print_state_with(p, power);
+    }
+    Ok(())
+}
+
 async fn cycle(mut p: Connected, opts: CycleOptions) -> Result<()> {
     // Check up front, so a refusal comes before anything is switched.
     let off_for = p.plan_cycle(opts)?;
@@ -333,24 +342,25 @@ fn make_controller(path: &Path, holder: Option<&str>, wait_lock: Duration) -> Re
     })
 }
 
-/// Takes `key`'s lock, runs `command` with the MAC added to [`HELD_ENV`], and returns its exit
-/// code. No connection is made: the lock is by MAC, which the config already knows.
+/// Takes `key`'s lock, runs `command` with the plug added to [`HELD_ENV`], and returns its
+/// exit code. No connection is made: the lock is by MAC and outlet, which the config already
+/// knows.
 async fn hold_lock(controller: &Controller, key: &str, command: &[String]) -> Result<i32> {
-    let (name, mac) = if let Some(pc) = controller.config().find(key) {
-        (pc.name.clone(), pc.mac)
+    let (name, id) = if let Some((pc, id)) = controller.config().find(key) {
+        (Config::name_for(pc, id), id)
     } else {
-        let mac: Mac = key.parse().with_context(|| {
+        let id: PlugId = key.parse().with_context(|| {
             format!("{key:?} is not a configured plug or a MAC; lock takes one of those")
         })?;
-        (mac.to_string(), mac)
+        (id.to_string(), id)
     };
     let locks = controller
         .locks()
         .context("no local data directory for plug locks; set PLUGCTL_LOCK_DIR")?;
-    let lock = locks.acquire(mac, &name, controller.lock_wait()).await?;
+    let lock = locks.acquire(id, &name, controller.lock_wait()).await?;
     let held = match std::env::var(HELD_ENV) {
-        Ok(v) if !v.is_empty() => format!("{v},{mac}"),
-        _ => mac.to_string(),
+        Ok(v) if !v.is_empty() => format!("{v},{id}"),
+        _ => id.to_string(),
     };
     let (program, args) = command.split_first().context("no command to run")?;
     let status = std::process::Command::new(program)
@@ -405,7 +415,11 @@ async fn discover(
     let found = plugctl::brand_by_name("kasa")?
         .discover(targets, timeout)
         .await?;
-    let named = |mac| config.by_mac(mac).map(|p| p.name.as_str());
+    let named = |mac| {
+        config
+            .entry(PlugId { mac, outlet: None })
+            .map(|p| p.name.as_str())
+    };
     if json {
         let rows: Vec<_> = found
             .iter()
@@ -448,19 +462,16 @@ fn add(
     protected: bool,
 ) -> Result<()> {
     let existing = Config::load(path)?;
-    if let Some(other) = existing.find(name) {
+    if let Some((other, _)) = existing.find(name) {
         bail!(
             "a plug named {:?} is already in {}",
             other.name,
             path.display()
         );
     }
-    if let Some(other) = existing.by_mac(p.info.mac) {
-        bail!(
-            "{} is already in the config as {:?}",
-            p.info.mac,
-            other.name
-        );
+    let id = p.info.id();
+    if let Some(other) = existing.plugs.iter().find(|q| q.id() == id) {
+        bail!("{id} is already in the config as {:?}", other.name);
     }
     if let Some(v) = via
         && !existing.routes.contains_key(v)
@@ -476,6 +487,9 @@ fn add(
         format!("mac = \"{}\"", p.info.mac),
         format!("host = \"{}\"", p.target.ip()),
     ];
+    if let Some(n) = p.info.outlet {
+        lines.push(format!("outlet = {n}"));
+    }
     if let Some(v) = via {
         lines.push(format!("route = {}", quote(v)));
     }
@@ -498,8 +512,7 @@ fn add(
     }
     std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
     println!(
-        "Added {name} ({}, \"{}\") to {}",
-        p.info.mac,
+        "Added {name} ({id}, \"{}\") to {}",
         p.info.alias,
         path.display()
     );
@@ -515,13 +528,28 @@ fn describe(p: &Connected) -> serde_json::Value {
         on_for,
         firmware,
         rssi,
+        outlet,
+        outlets,
     } = &p.info;
+    let outlets: Vec<_> = outlets
+        .iter()
+        .map(|o| {
+            serde_json::json!({
+                "outlet": o.number,
+                "alias": o.alias,
+                "on": o.on,
+                "on_for_secs": o.on_for.map(|d| d.as_secs()),
+            })
+        })
+        .collect();
     serde_json::json!({
         "name": p.name,
         "on": on,
         "alias": alias,
         "model": model,
         "mac": mac,
+        "outlet": outlet,
+        "outlets": (!outlets.is_empty()).then_some(outlets),
         "address": p.target.ip(),
         "on_for_secs": on_for.map(|d| d.as_secs()),
         "on_since": on_for.and_then(|d| std::time::SystemTime::now().checked_sub(d))
@@ -552,7 +580,14 @@ fn print_state(p: &Connected) {
 
 fn print_state_with(p: &Connected, power: Option<f64>) {
     let i = &p.info;
-    let state = if i.on { "on" } else { "off" };
+    let state = if i.is_strip() {
+        let on = i.outlets.iter().filter(|o| o.on).count();
+        format!("{on} of {} outlets on", i.outlets.len())
+    } else if i.on {
+        "on".to_owned()
+    } else {
+        "off".to_owned()
+    };
     let since = i
         .on_for
         .filter(|d| !d.is_zero())
@@ -575,6 +610,21 @@ fn print_state_with(p: &Connected, power: Option<f64>) {
         i.mac,
         p.target.ip()
     );
+    for o in &i.outlets {
+        let since = o
+            .on_for
+            .filter(|d| !d.is_zero())
+            .map_or_else(String::new, |d| {
+                format!(", on for {}", humantime::format_duration(d))
+            });
+        println!(
+            "  {}#{}: {}{since} \"{}\"",
+            p.name,
+            o.number,
+            if o.on { "on" } else { "off" },
+            o.alias
+        );
+    }
 }
 
 fn login(brand: &str, username: Option<String>, password_stdin: bool) -> Result<()> {

@@ -53,6 +53,18 @@ On a device with a power meter:
 1. With the load off or idle, `plugctl wait <name> --below 1W --for 2s` succeeds after about 2 s, and `--above 1W --timeout 3s` fails with the last reading.
 1. After `plugctl cycle <name>`, `plugctl wait <name> --above <idle draw> --for 5s` succeeds once the load is up.
 
+## Power strips
+
+On a Kasa power strip in the config as `<strip>`:
+
+1. `plugctl state <strip>` lists every outlet with its name from the app, and `--json` has `outlets`.
+1. `plugctl state <strip>#2` shows outlet 2 alone, and `<strip>#9` fails with "has N outlets".
+1. `plugctl off <strip>` fails with "is a power strip" and switches nothing.
+1. `plugctl cycle <strip>#2` switches outlet 2 alone; the others stay as they were.
+1. While `plugctl lock <strip>#2 --holder test -- sleep 10` runs, `plugctl on <strip>#1` succeeds and `plugctl on <strip>#2` fails with "is locked by test".
+1. On an HS300, `plugctl state <strip>#2` shows that outlet's watts.
+1. `plugctl state <plug>#1` on a plug that is not a strip fails with "is not a power strip".
+
 ## Refusals (nothing is switched)
 
 1. `plugctl off <protected>` and `plugctl cycle <protected>` fail with "is protected" and print nothing else first.

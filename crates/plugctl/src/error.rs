@@ -107,6 +107,16 @@ pub enum Error {
         holder: String,
     },
 
+    /// A whole power strip was asked to switch. Only its outlets switch, one at a time, so a
+    /// typo cannot cut every outlet at once.
+    #[error("plug {name} is a power strip with {outlets} outlets; switch one, such as {name}#1")]
+    WholeStrip {
+        /// The strip's configured name.
+        name: String,
+        /// How many outlets it has.
+        outlets: usize,
+    },
+
     /// The device has no power meter.
     #[error("plug {0} has no power meter")]
     NoPowerMeter(String),

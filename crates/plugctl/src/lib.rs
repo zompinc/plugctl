@@ -37,5 +37,5 @@ pub use error::{Error, Result};
 pub use lock::{HELD_ENV, Locks, PlugLock};
 pub use mac::Mac;
 pub use off_log::OffLog;
-pub use plug::{Brand, Found, Plug, PlugInfo, brand_by_name};
+pub use plug::{Brand, Found, Outlet, Plug, PlugId, PlugInfo, brand_by_name, split_outlet};
 pub use route::{DEFAULT_LOOKUP, Endpoint, Route};

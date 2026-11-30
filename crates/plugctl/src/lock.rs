@@ -1,20 +1,22 @@
 //! A per-plug lock, so two jobs on one machine cannot switch the same plug at once.
 //!
-//! Each plug has a lock file named after its MAC. The lock is the operating system's file
+//! Each plug has a lock file named after its MAC, and each power strip outlet one named after
+//! the MAC and the outlet's number, so jobs on different outlets of a strip do not wait on
+//! each other. The lock is the operating system's file
 //! lock (`LockFileEx` on Windows, `flock` on Unix), which is released when the process ends
 //! however it ends, so a crashed job never leaves a plug locked. A second file beside it says
 //! who holds the lock: on Windows a locked file cannot be read by anyone else.
 //!
 //! A `plugctl lock <plug> -- <command>` holds the lock while its command runs, and lists the
-//! MAC in [`HELD_ENV`] so that the plugctl calls inside the command know it is theirs.
+//! plug's [`PlugId`] in [`HELD_ENV`] so that the plugctl calls inside the command know it is theirs.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::{Error, Mac, Result};
+use crate::{Error, PlugId, Result};
 
-/// Lists the MACs (comma-separated) that an enclosing `plugctl lock` holds for this process.
+/// Lists the plugs (comma-separated [`PlugId`]s: a MAC, with `#N` for a strip outlet) that an enclosing `plugctl lock` holds for this process.
 pub const HELD_ENV: &str = "PLUGCTL_HELD_LOCKS";
 
 /// How often a waiting lock is retried.
@@ -61,27 +63,30 @@ impl Locks {
         &self.dir
     }
 
-    /// Whether an enclosing `plugctl lock` already holds `mac` for this process.
+    /// Whether an enclosing `plugctl lock` already holds `id` for this process.
     #[must_use]
-    pub fn held_by_parent(mac: Mac) -> bool {
-        std::env::var(HELD_ENV).is_ok_and(|v| lists(&v, mac))
+    pub fn held_by_parent(id: PlugId) -> bool {
+        std::env::var(HELD_ENV).is_ok_and(|v| lists(&v, id))
     }
 
-    /// Takes `mac`'s lock, waiting up to `wait` for another holder to let go. `name` is only for
+    /// Takes `id`'s lock, waiting up to `wait` for another holder to let go. `name` is only for
     /// the error message.
     ///
     /// # Errors
     ///
     /// [`Error::Locked`] when it is still held after `wait`, or [`Error::Config`] when the lock
     /// file cannot be created.
-    pub async fn acquire(&self, mac: Mac, name: &str, wait: Duration) -> Result<PlugLock> {
+    pub async fn acquire(&self, id: PlugId, name: &str, wait: Duration) -> Result<PlugLock> {
         let fail = |e: &dyn std::fmt::Display| Error::Config {
             path: self.dir.display().to_string(),
             message: format!("plug lock: {e}"),
         };
         std::fs::create_dir_all(&self.dir).map_err(|e| fail(&e))?;
         // ':' is not allowed in Windows file names.
-        let stem = mac.to_string().replace(':', "-");
+        let mut stem = id.mac.to_string().replace(':', "-");
+        if let Some(n) = id.outlet {
+            stem = format!("{stem}-outlet{n}");
+        }
         let path = self.dir.join(format!("{stem}.lock"));
         let holder_path = self.dir.join(format!("{stem}.holder"));
         let file = OpenOptions::new()
@@ -148,9 +153,9 @@ impl Drop for PlugLock {
     }
 }
 
-fn lists(held: &str, mac: Mac) -> bool {
+fn lists(held: &str, id: PlugId) -> bool {
     held.split(',')
-        .any(|m| m.trim().parse::<Mac>().is_ok_and(|m| m == mac))
+        .any(|m| m.trim().parse::<PlugId>().is_ok_and(|m| m == id))
 }
 
 fn read_holder(path: &Path) -> String {
@@ -182,7 +187,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_holder_is_refused_with_the_first_ones_name() {
         let d = dir("refuse");
-        let mac: Mac = "00:00:5E:00:53:01".parse().unwrap();
+        let mac: PlugId = "00:00:5E:00:53:01".parse().unwrap();
         let first = Locks::new(&d, "job-a")
             .acquire(mac, "bench", Duration::ZERO)
             .await
@@ -197,12 +202,13 @@ mod tests {
             "{msg}"
         );
 
-        // Another plug is not affected.
-        let other: Mac = "00:00:5E:00:53:02".parse().unwrap();
-        Locks::new(&d, "job-b")
-            .acquire(other, "other", Duration::ZERO)
-            .await
-            .unwrap();
+        // Another plug is not affected, nor an outlet of a strip with that MAC.
+        for other in ["00:00:5E:00:53:02", "00:00:5E:00:53:01#2"] {
+            Locks::new(&d, "job-b")
+                .acquire(other.parse().unwrap(), "other", Duration::ZERO)
+                .await
+                .unwrap();
+        }
 
         drop(first);
         let second = Locks::new(&d, "job-b")
@@ -217,7 +223,7 @@ mod tests {
     #[tokio::test]
     async fn a_waiting_holder_gets_it_when_released() {
         let d = dir("wait");
-        let mac: Mac = "00:00:5E:00:53:01".parse().unwrap();
+        let mac: PlugId = "00:00:5E:00:53:01".parse().unwrap();
         let first = Locks::new(&d, "job-a")
             .acquire(mac, "bench", Duration::ZERO)
             .await
@@ -237,10 +243,14 @@ mod tests {
     }
 
     #[test]
-    fn reads_held_macs() {
-        let mac: Mac = "00:00:5E:00:53:01".parse().unwrap();
+    fn reads_held_plugs() {
+        let mac: PlugId = "00:00:5E:00:53:01".parse().unwrap();
         assert!(lists("00:00:5E:00:53:09, 00-00-5e-00-53-01", mac));
         assert!(!lists("00:00:5E:00:53:09", mac));
         assert!(!lists("", mac));
+        assert!(!lists("00:00:5E:00:53:01#1", mac));
+        let outlet: PlugId = "00:00:5E:00:53:01#1".parse().unwrap();
+        assert!(lists("00:00:5E:00:53:09, 00-00-5e-00-53-01#1", outlet));
+        assert!(!lists("00:00:5E:00:53:01", outlet));
     }
 }

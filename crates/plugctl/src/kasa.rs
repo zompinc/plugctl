@@ -15,7 +15,7 @@ use kasa_core::transport::{KlapTransport, Transport};
 
 use tokio::net::UdpSocket;
 
-use crate::{Brand, Credentials, Error, Found, Plug, PlugInfo, Result};
+use crate::{Brand, Credentials, Error, Found, Outlet, Plug, PlugInfo, Result};
 
 /// KLAP's port on the plug.
 pub const KLAP_PORT: u16 = 80;
@@ -53,6 +53,7 @@ impl Brand for Kasa {
         &self,
         addr: SocketAddr,
         credentials: Option<&Credentials>,
+        outlet: Option<u8>,
     ) -> Result<Box<dyn Plug>> {
         let creds = credentials.map_or_else(kasa_core::Credentials::blank, |c| {
             kasa_core::Credentials::new(c.username.clone(), c.password().to_owned())
@@ -64,7 +65,8 @@ impl Brand for Kasa {
         Ok(Box::new(KasaPlug {
             addr,
             transport,
-            kind: OnceLock::new(),
+            outlet,
+            shape: OnceLock::new(),
         }))
     }
 
@@ -81,14 +83,27 @@ impl Brand for Kasa {
 struct KasaPlug {
     addr: SocketAddr,
     transport: KlapTransport,
-    /// What kind of device this is, learned from the first sysinfo read.
-    kind: OnceLock<Kind>,
+    /// The strip outlet this connection is for, counting from 1.
+    outlet: Option<u8>,
+    /// What the device is, learned from the first sysinfo read.
+    shape: OnceLock<Shape>,
+}
+
+/// What a sysinfo read says about how to talk to the device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shape {
+    kind: Kind,
+    /// The outlet's child ID, when this connection is for one outlet of a strip. Requests carry
+    /// it in a `context`, which aims them at that outlet alone.
+    child: Option<String>,
+    /// How many outlets the device has: 0 for anything but a power strip.
+    outlets: usize,
 }
 
 /// Kasa devices share the sysinfo command but switch through different modules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    /// Plugs, power strips' main relay, wall switches: `relay_state`.
+    /// Plugs, power strip outlets, wall switches: `relay_state`.
     Relay,
     /// Bulbs: `light_state.on_off`, switched through the lighting service.
     Bulb,
@@ -117,23 +132,42 @@ impl Kind {
         }
     }
 
-    /// The JSON command that switches a device of this kind.
-    fn switch_command(self, on: bool) -> String {
-        let (module, method) = self.switch_target();
+    /// The arguments of a switch command for a device of this kind.
+    fn switch_args(self, on: bool) -> serde_json::Value {
         let on = u8::from(on);
-        let args = match self {
+        match self {
             Self::Relay => serde_json::json!({ "state": on }),
             // No fade, so an off is an off straight away, as on a plug.
             Self::Bulb | Self::LightStrip => {
                 serde_json::json!({ "on_off": on, "transition_period": 0 })
             }
-        };
-        serde_json::json!({ module: { method: args } }).to_string()
+        }
     }
 }
 
-/// Reads the device's identity, state and kind from a `get_sysinfo` reply.
-fn parse_sysinfo(reply: &str) -> std::result::Result<(PlugInfo, Kind), String> {
+impl Shape {
+    /// A request for `module.method`, aimed at this connection's outlet on a strip.
+    fn request(&self, module: &str, method: &str, args: &serde_json::Value) -> String {
+        let mut v = serde_json::json!({ module: { method: args } });
+        if let Some(id) = &self.child {
+            v["context"] = serde_json::json!({ "child_ids": [id] });
+        }
+        v.to_string()
+    }
+
+    /// The JSON command that switches the device, or this connection's outlet.
+    fn switch_command(&self, on: bool) -> String {
+        let (module, method) = self.kind.switch_target();
+        self.request(module, method, &self.kind.switch_args(on))
+    }
+}
+
+/// Reads the device's identity, state and shape from a `get_sysinfo` reply. With `outlet`, the
+/// identity and state are that outlet's, and a device that is not a strip is an error.
+fn parse_sysinfo(
+    reply: &str,
+    outlet: Option<u8>,
+) -> std::result::Result<(PlugInfo, Shape), String> {
     let v: serde_json::Value = serde_json::from_str(reply).map_err(|e| e.to_string())?;
     let s = v
         .pointer("/system/get_sysinfo")
@@ -161,23 +195,104 @@ fn parse_sysinfo(reply: &str) -> std::result::Result<(PlugInfo, Kind), String> {
     let mac = Some(text("mac"))
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| text("mic_mac"));
-    let on_time = int(s.get("on_time")).and_then(|t| u64::try_from(t).ok());
     let rssi = int(s.get("rssi")).and_then(|r| i32::try_from(r).ok());
-    let info = PlugInfo {
+    let mut info = PlugInfo {
         alias: text("alias"),
         model: text("model"),
         mac: mac.parse().map_err(|e: Error| e.to_string())?,
         on,
         // Bulbs do not say how long they have been on.
-        on_for: if on {
-            on_time.map(Duration::from_secs)
-        } else {
-            None
-        },
+        on_for: on_for(on, s.get("on_time")),
         firmware: text("sw_ver"),
         rssi: rssi.filter(|r| *r != 0),
+        outlet: None,
+        outlets: Vec::new(),
     };
-    Ok((info, kind))
+    let mut shape = Shape {
+        kind,
+        child: None,
+        outlets: 0,
+    };
+    read_outlets(s, outlet, &mut info, &mut shape)?;
+    Ok((info, shape))
+}
+
+/// How long something has been on, from an `on_time` in seconds. A negative one turns up on
+/// some strip firmware; it means nothing useful.
+fn on_for(on: bool, on_time: Option<&serde_json::Value>) -> Option<Duration> {
+    on_time
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|t| u64::try_from(t).ok())
+        .filter(|_| on)
+        .map(Duration::from_secs)
+}
+
+/// A power strip lists its outlets as `children`, and has no `relay_state` of its own. Fills in
+/// the outlets of a whole strip, or with `outlet`, makes `info` that outlet's.
+fn read_outlets(
+    sysinfo: &serde_json::Value,
+    outlet: Option<u8>,
+    info: &mut PlugInfo,
+    shape: &mut Shape,
+) -> std::result::Result<(), String> {
+    let field = |c: &serde_json::Value, k: &str| {
+        c.get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let children = sysinfo
+        .get("children")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let outlets: Vec<Outlet> = children
+        .iter()
+        .zip(1..=u8::MAX)
+        .map(|(c, number)| {
+            let on = c.get("state").and_then(serde_json::Value::as_i64) == Some(1);
+            Outlet {
+                number,
+                alias: field(c, "alias"),
+                on,
+                on_for: on_for(on, c.get("on_time")),
+            }
+        })
+        .collect();
+    shape.outlets = outlets.len();
+    let Some(n) = outlet else {
+        if !outlets.is_empty() {
+            info.on = outlets.iter().any(|o| o.on);
+            info.on_for = None;
+            info.outlets = outlets;
+        }
+        return Ok(());
+    };
+    let index = usize::from(n - 1);
+    let (Some(o), Some(child)) = (outlets.get(index), children.get(index)) else {
+        let model = &info.model;
+        return Err(if outlets.is_empty() {
+            format!("{model} is not a power strip, so it has no outlet {n}")
+        } else {
+            format!("{model} has {} outlets, so no outlet {n}", outlets.len())
+        });
+    };
+    let id = field(child, "id");
+    if id.is_empty() {
+        return Err(format!("outlet {n} has no id"));
+    }
+    // Current firmware gives the full ID, the strip's deviceId plus two digits; some older
+    // firmware gives only the digits.
+    shape.child = Some(if id.len() <= 2 {
+        format!("{}{id:0>2}", field(sysinfo, "deviceId"))
+    } else {
+        id
+    });
+    info.alias.clone_from(&o.alias);
+    info.on = o.on;
+    info.on_for = o.on_for;
+    info.outlet = Some(n);
+    Ok(())
 }
 
 /// Reads the watts from a `get_realtime` reply, or `None` when the device has no meter (it
@@ -233,41 +348,59 @@ impl Plug for KasaPlug {
             .send(SYSINFO_COMMAND)
             .await
             .map_err(|e| device_error(self.addr, &e))?;
-        let (info, kind) = parse_sysinfo(&reply).map_err(|m| self.error(m))?;
-        let _ = self.kind.set(kind);
+        let (info, shape) = parse_sysinfo(&reply, self.outlet).map_err(|m| self.error(m))?;
+        let _ = self.shape.set(shape);
         Ok(info)
     }
 
     async fn set_on(&self, on: bool) -> Result<()> {
-        let kind = self.kind().await?;
+        let shape = self.shape().await?;
+        if shape.outlets > 0 && shape.child.is_none() {
+            // A switch without a context would switch every outlet at once.
+            return Err(self.error(format!(
+                "a power strip with {} outlets: switch one outlet at a time",
+                shape.outlets
+            )));
+        }
         let reply = self
             .transport
-            .send(&kind.switch_command(on))
+            .send(&shape.switch_command(on))
             .await
             .map_err(|e| device_error(self.addr, &e))?;
-        check_switch_reply(kind, &reply).map_err(|m| self.error(m))
+        check_switch_reply(shape.kind, &reply).map_err(|m| self.error(m))
     }
 
     async fn power(&self) -> Result<Option<f64>> {
-        let kind = self.kind().await?;
-        let command = serde_json::json!({ kind.emeter_module(): { "get_realtime": {} } });
+        let shape = self.shape().await?;
+        // A strip meters each outlet, not the whole strip.
+        if shape.outlets > 0 && shape.child.is_none() {
+            return Ok(None);
+        }
+        let command = shape.request(
+            shape.kind.emeter_module(),
+            "get_realtime",
+            &serde_json::json!({}),
+        );
         let reply = self
             .transport
-            .send(&command.to_string())
+            .send(&command)
             .await
             .map_err(|e| device_error(self.addr, &e))?;
-        parse_power(kind, &reply).map_err(|m| self.error(m))
+        parse_power(shape.kind, &reply).map_err(|m| self.error(m))
     }
 }
 
 impl KasaPlug {
-    /// What kind of device this is, reading sysinfo first if nothing has yet.
-    async fn kind(&self) -> Result<Kind> {
-        if let Some(k) = self.kind.get() {
-            return Ok(*k);
+    /// What the device is, reading sysinfo first if nothing has yet.
+    async fn shape(&self) -> Result<Shape> {
+        if let Some(s) = self.shape.get() {
+            return Ok(s.clone());
         }
         self.info().await?;
-        Ok(self.kind.get().copied().unwrap_or(Kind::Relay))
+        self.shape
+            .get()
+            .cloned()
+            .ok_or_else(|| self.error("sysinfo read did not record the device's shape".into()))
     }
 
     fn error(&self, message: String) -> Error {
@@ -480,39 +613,94 @@ mod tests {
 
     #[test]
     fn reads_a_bulb() {
-        let (info, kind) = parse_sysinfo(BULB).unwrap();
-        assert_eq!(kind, Kind::Bulb);
+        let (info, shape) = parse_sysinfo(BULB, None).unwrap();
+        assert_eq!(shape.kind, Kind::Bulb);
         assert!(info.on);
         assert_eq!(info.on_for, None);
         assert_eq!(info.mac.to_string(), "00:00:5E:00:53:01");
         assert_eq!((info.model.as_str(), info.rssi), ("KL125(US)", Some(-50)));
 
         let off = BULB.replace(r#""on_off":1"#, r#""on_off":0"#);
-        assert!(!parse_sysinfo(&off).unwrap().0.on);
+        assert!(!parse_sysinfo(&off, None).unwrap().0.on);
         let strip = BULB.replace(r#""rssi""#, r#""length":16,"rssi""#);
-        assert_eq!(parse_sysinfo(&strip).unwrap().1, Kind::LightStrip);
+        assert_eq!(
+            parse_sysinfo(&strip, None).unwrap().1.kind,
+            Kind::LightStrip
+        );
     }
 
     #[test]
     fn reads_a_plug() {
-        let (info, kind) = parse_sysinfo(PLUG).unwrap();
-        assert_eq!(kind, Kind::Relay);
+        let (info, shape) = parse_sysinfo(PLUG, None).unwrap();
+        assert_eq!(shape.kind, Kind::Relay);
+        assert_eq!(shape.outlets, 0);
         assert!(info.on);
         assert_eq!(info.on_for, Some(Duration::from_secs(42)));
         let off = PLUG.replace(r#""relay_state":1"#, r#""relay_state":0"#);
-        assert!(!parse_sysinfo(&off).unwrap().0.on);
+        assert!(!parse_sysinfo(&off, None).unwrap().0.on);
+        let e = parse_sysinfo(PLUG, Some(1)).unwrap_err();
+        assert!(e.contains("not a power strip"), "{e}");
+    }
+
+    /// Shaped like an HS300's reply: no `relay_state` of its own, an outlet per child. The last
+    /// child's ID is the short form some older firmware gives.
+    const STRIP: &str = r#"{"system":{"get_sysinfo":{"sw_ver":"1.0.12","model":"HS300(US)","alias":"Bench strip","mac":"00:00:5E:00:53:03","deviceId":"8006AB","child_num":3,"children":[{"id":"8006AB00","state":1,"alias":"Pi","on_time":120},{"id":"8006AB01","state":0,"alias":"Dongle","on_time":0},{"id":"2","state":1,"alias":"Hub","on_time":-32407}],"rssi":-55,"err_code":0}}}"#;
+
+    #[test]
+    fn reads_a_power_strip() {
+        let (info, shape) = parse_sysinfo(STRIP, None).unwrap();
+        assert_eq!((shape.outlets, shape.child), (3, None));
+        assert!(info.is_strip() && info.on && info.outlet.is_none());
+        let names: Vec<_> = info.outlets.iter().map(|o| (o.number, o.on)).collect();
+        assert_eq!(names, [(1, true), (2, false), (3, true)]);
+        // A negative on_time is not a duration.
+        assert_eq!(info.outlets[2].on_for, None);
+
+        let (info, shape) = parse_sysinfo(STRIP, Some(1)).unwrap();
+        assert_eq!(shape.child.as_deref(), Some("8006AB00"));
+        assert_eq!((info.alias.as_str(), info.on), ("Pi", true));
+        assert_eq!(info.on_for, Some(Duration::from_secs(120)));
+        assert_eq!(info.id().to_string(), "00:00:5E:00:53:03#1");
+        assert!(!info.is_strip());
+
+        let (info, _) = parse_sysinfo(STRIP, Some(2)).unwrap();
+        assert!(!info.on);
+        assert_eq!(info.on_for, None);
+        let (_, shape) = parse_sysinfo(STRIP, Some(3)).unwrap();
+        assert_eq!(shape.child.as_deref(), Some("8006AB02"));
+
+        let e = parse_sysinfo(STRIP, Some(4)).unwrap_err();
+        assert!(e.contains("has 3 outlets"), "{e}");
     }
 
     #[test]
     fn switch_commands() {
         let v = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+        let shape = |kind, child: Option<&str>| Shape {
+            kind,
+            child: child.map(str::to_owned),
+            outlets: 0,
+        };
         assert_eq!(
-            v(Kind::Relay.switch_command(false)),
+            v(shape(Kind::Relay, None).switch_command(false)),
             serde_json::json!({"system":{"set_relay_state":{"state":0}}})
         );
         assert_eq!(
-            v(Kind::Bulb.switch_command(true)),
+            v(shape(Kind::Bulb, None).switch_command(true)),
             serde_json::json!({"smartlife.iot.smartbulb.lightingservice":{"transition_light_state":{"on_off":1,"transition_period":0}}})
+        );
+        // One outlet of a strip: the same command, aimed by a context.
+        assert_eq!(
+            v(shape(Kind::Relay, Some("8006AB01")).switch_command(true)),
+            serde_json::json!({"context":{"child_ids":["8006AB01"]},"system":{"set_relay_state":{"state":1}}})
+        );
+        assert_eq!(
+            v(shape(Kind::Relay, Some("8006AB01")).request(
+                "emeter",
+                "get_realtime",
+                &serde_json::json!({})
+            )),
+            serde_json::json!({"context":{"child_ids":["8006AB01"]},"emeter":{"get_realtime":{}}})
         );
     }
 

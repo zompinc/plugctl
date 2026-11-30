@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use crate::{
     Brand, Config, CredentialSource, Credentials, EnvCredentials, Error, Locks, OffLog, Plug,
-    PlugConfig, PlugInfo, PlugLock, Result, Route, brand_by_name, default_sources,
+    PlugConfig, PlugId, PlugInfo, PlugLock, Result, Route, brand_by_name, default_sources,
+    split_outlet,
 };
 
 /// How long `cycle` keeps a plug off when neither the caller nor the config says.
@@ -178,45 +179,56 @@ impl Controller {
         })
     }
 
-    /// Connects to a plug given by config name, MAC, or IP address.
+    /// Connects to a plug given by config name, MAC, or IP address, with `#N` after it for
+    /// outlet N of a power strip.
     ///
     /// `via` overrides the route: a route name from the config, or else an SSH destination. A
     /// plug given by IP uses the `kasa` brand, and picks up the rules of whichever configured
-    /// plug turns out to have its MAC.
+    /// plug turns out to have its MAC (and outlet).
     ///
     /// # Errors
     ///
     /// When the plug is unknown, cannot be reached, or is not the device the config expects.
     pub async fn connect(&self, key: &str, via: Option<&str>) -> Result<Connected> {
         let via = via.map(|v| self.config.route(v).or_else(|_| Ok::<_, Error>(ssh(v))));
-        if let Some(pc) = self.config.find(key) {
+        if let Some((pc, id)) = self.config.find(key) {
             let route = match via {
                 Some(r) => r?,
                 None => self.config.route_for(pc)?,
             };
-            return self.connect_configured(pc, route).await;
+            return self.connect_configured(pc, id, route).await;
         }
-        let ip: IpAddr = key
+        let (base, outlet) = split_outlet(key);
+        let ip: IpAddr = base
             .parse()
             .map_err(|_| Error::UnknownPlug(key.to_owned()))?;
         let route = via.transpose()?.unwrap_or(Route::Direct);
         let brand = (self.brands)("kasa")?;
-        let mut c = self.connect_at(brand, route, ip, key.to_owned()).await?;
-        c.config = self.config.by_mac(c.info.mac).cloned();
+        let mut c = self
+            .connect_at(brand, route, ip, outlet, key.to_owned())
+            .await?;
+        let id = c.info.id();
+        c.config = self.config.entry(id).cloned();
         if let Some(pc) = &c.config {
-            c.name.clone_from(&pc.name);
+            c.name = Config::name_for(pc, id);
         }
         Ok(c)
     }
 
-    async fn connect_configured(&self, pc: &PlugConfig, route: Route) -> Result<Connected> {
+    async fn connect_configured(
+        &self,
+        pc: &PlugConfig,
+        id: PlugId,
+        route: Route,
+    ) -> Result<Connected> {
         let brand = (self.brands)(&pc.brand)?;
+        let name = Config::name_for(pc, id);
         let mut failures = Vec::new();
         let mut tried = None;
 
         if let Some(host) = pc.host {
             tried = Some(host);
-            match self.try_plug(pc, &brand, &route, host).await {
+            match self.try_plug(pc, id, &name, &brand, &route, host).await {
                 Ok(c) => return Ok(c),
                 Err(e) => failures.push(format!("{host}: {e}")),
             }
@@ -226,7 +238,7 @@ impl Controller {
             .await
         {
             Ok(Some(ip)) if Some(ip) == tried => {}
-            Ok(Some(ip)) => match self.try_plug(pc, &brand, &route, ip).await {
+            Ok(Some(ip)) => match self.try_plug(pc, id, &name, &brand, &route, ip).await {
                 Ok(c) => return Ok(c),
                 Err(e) => failures.push(format!("{ip}: {e}")),
             },
@@ -234,7 +246,7 @@ impl Controller {
             Err(e) => failures.push(e.to_string()),
         }
         Err(Error::NotFound {
-            name: pc.name.clone(),
+            name,
             mac: pc.mac,
             reason: failures.join("; "),
         })
@@ -243,12 +255,14 @@ impl Controller {
     async fn try_plug(
         &self,
         pc: &PlugConfig,
+        id: PlugId,
+        name: &str,
         brand: &Arc<dyn Brand>,
         route: &Route,
         ip: IpAddr,
     ) -> Result<Connected> {
         let mut c = self
-            .connect_at(brand.clone(), route.clone(), ip, pc.name.clone())
+            .connect_at(brand.clone(), route.clone(), ip, id.outlet, name.to_owned())
             .await?;
         // The safety check everything else rests on: never switch a device just because it
         // answered at the address we expected. DHCP may have given that address to another plug.
@@ -267,6 +281,7 @@ impl Controller {
         brand: Arc<dyn Brand>,
         route: Route,
         ip: IpAddr,
+        outlet: Option<u8>,
         name: String,
     ) -> Result<Connected> {
         let credentials = if brand.needs_credentials() {
@@ -275,7 +290,9 @@ impl Controller {
             None
         };
         let endpoint = route.open(ip, brand.port()).await?;
-        let plug = brand.connect(endpoint.addr, credentials.as_ref()).await?;
+        let plug = brand
+            .connect(endpoint.addr, credentials.as_ref(), outlet)
+            .await?;
         let info = plug.info().await?;
         Ok(Connected {
             name,
@@ -336,14 +353,14 @@ impl Connected {
     ///
     /// [`Error::Locked`] when another job still holds it after the controller's lock wait.
     pub async fn lock(&mut self) -> Result<()> {
-        if self.lock.is_some() || Locks::held_by_parent(self.info.mac) {
+        if self.lock.is_some() || Locks::held_by_parent(self.info.id()) {
             return Ok(());
         }
         let Some(locks) = &self.locks else {
             return Ok(());
         };
         let lock = locks
-            .acquire(self.info.mac, &self.name, self.lock_wait)
+            .acquire(self.info.id(), &self.name, self.lock_wait)
             .await?;
         let waited = lock.waited();
         self.lock = Some(lock);
@@ -351,6 +368,17 @@ impl Connected {
             // The other job may have switched it, and this session may have gone stale.
             self.reconnect().await?;
             self.refresh().await?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a whole power strip: only one outlet at a time switches.
+    fn check_switchable(&self) -> Result<()> {
+        if self.info.is_strip() {
+            return Err(Error::WholeStrip {
+                name: self.name.clone(),
+                outlets: self.info.outlets.len(),
+            });
         }
         Ok(())
     }
@@ -383,6 +411,7 @@ impl Connected {
     /// Switching on a plug that plugctl switched off less than `min_off` ago first waits out the
     /// rest; [`on_wait`](Self::on_wait) says how long that will be.
     pub async fn set(&mut self, on: bool, opts: SwitchOptions) -> Result<()> {
+        self.check_switchable()?;
         if !on && self.protected() && !opts.allow_protected {
             return Err(Error::Protected(self.name.clone()));
         }
@@ -394,12 +423,12 @@ impl Connected {
         self.plug.set_on(on).await?;
         self.confirm(on).await?;
         if let Some(log) = &self.off_log {
-            let mac = self.info.mac;
+            let id = self.info.id();
             // Not worth failing a switch that worked; it only weakens the next `on`'s wait.
             if let Err(e) = if on {
-                log.clear(mac)
+                log.clear(id)
             } else {
-                log.record_off(mac)
+                log.record_off(id)
             } {
                 tracing::warn!(plug = %self.name, "off log: {e}");
             }
@@ -414,7 +443,7 @@ impl Connected {
         if self.info.on {
             return None;
         }
-        let off_for = self.off_log.as_ref()?.off_for(self.info.mac)?;
+        let off_for = self.off_log.as_ref()?.off_for(self.info.id())?;
         let wait = self.min_off().saturating_sub(off_for);
         (!wait.is_zero()).then_some(wait)
     }
@@ -437,6 +466,7 @@ impl Connected {
     /// [`Error::Protected`] for a protected plug without the override, or
     /// [`Error::OffTooShort`] when `opts.off_for` is below the plug's `min_off`.
     pub fn plan_cycle(&self, opts: CycleOptions) -> Result<Duration> {
+        self.check_switchable()?;
         if self.protected() && !opts.allow_protected {
             return Err(Error::Protected(self.name.clone()));
         }
@@ -578,7 +608,7 @@ impl Connected {
         let endpoint = self.route.open(self.target.ip(), self.brand.port()).await?;
         self.plug = self
             .brand
-            .connect(endpoint.addr, self.credentials.as_ref())
+            .connect(endpoint.addr, self.credentials.as_ref(), self.info.outlet)
             .await?;
         self.endpoint = endpoint;
         Ok(())
@@ -594,15 +624,21 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
-    use crate::Found;
+    use crate::{Found, Outlet};
 
     const MAC_A: &str = "00:00:5E:00:53:01";
     const MAC_B: &str = "00:00:5E:00:53:02";
+    const MAC_C: &str = "00:00:5E:00:53:03";
 
-    /// Two simulated plugs on a simulated LAN: one at .10 with `MAC_A`, one at .11 with `MAC_B`.
+    /// Slot of outlet N of the strip, in `Lan::on` and `Lan::switches`.
+    const STRIP: usize = 10;
+
+    /// Simulated devices on a simulated LAN: a plug at .10 with `MAC_A` (slot 0), a plug at .11
+    /// with `MAC_B` (slot 1), and a strip at .12 with `MAC_C` whose two outlets are slots 11
+    /// and 12.
     #[derive(Default)]
     struct Lan {
-        on: Mutex<[bool; 2]>,
+        on: Mutex<std::collections::BTreeMap<usize, bool>>,
         switches: Mutex<Vec<(usize, bool)>>,
         fail_next_on: Mutex<u32>,
         /// Watts drawn by plug 0 for each meter reading, in turn; the last one repeats.
@@ -610,13 +646,24 @@ mod tests {
     }
 
     struct FakeBrand(Arc<Lan>);
-    struct FakePlug(Arc<Lan>, usize);
+    /// The LAN, the device's index (2 for the strip), and the outlet asked for.
+    struct FakePlug(Arc<Lan>, usize, Option<u8>);
 
     fn index(ip: IpAddr) -> Option<usize> {
         match ip.to_string().as_str() {
             "192.0.2.10" => Some(0),
             "192.0.2.11" => Some(1),
+            "192.0.2.12" => Some(2),
             _ => None,
+        }
+    }
+
+    impl FakePlug {
+        fn slot(&self) -> usize {
+            match self.2 {
+                Some(n) => STRIP + usize::from(n),
+                None => self.1,
+            }
         }
     }
 
@@ -635,12 +682,13 @@ mod tests {
             &self,
             addr: SocketAddr,
             _: Option<&Credentials>,
+            outlet: Option<u8>,
         ) -> Result<Box<dyn Plug>> {
             let i = index(addr.ip()).ok_or_else(|| Error::Device {
                 host: addr.to_string(),
                 message: "no route to host".into(),
             })?;
-            Ok(Box::new(FakePlug(self.0.clone(), i)))
+            Ok(Box::new(FakePlug(self.0.clone(), i, outlet)))
         }
         async fn discover(&self, _: &[Ipv4Addr], _: Duration) -> Result<Vec<Found>> {
             let found = |mac: &str, ip: &str| -> Result<Found> {
@@ -655,6 +703,7 @@ mod tests {
             Ok(vec![
                 found(MAC_A, "192.0.2.10")?,
                 found(MAC_B, "192.0.2.11")?,
+                found(MAC_C, "192.0.2.12")?,
             ])
         }
     }
@@ -662,14 +711,37 @@ mod tests {
     #[async_trait]
     impl Plug for FakePlug {
         async fn info(&self) -> Result<PlugInfo> {
+            let on = self.0.on.lock().unwrap().clone();
+            let outlets = if self.1 == 2 && self.2.is_none() {
+                (1..=2)
+                    .map(|n| Outlet {
+                        number: n,
+                        alias: format!("outlet {n}"),
+                        on: on[&(STRIP + usize::from(n))],
+                        on_for: None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if self.2.is_some() && self.1 != 2 {
+                return Err(Error::Device {
+                    host: "fake".into(),
+                    message: "not a power strip".into(),
+                });
+            }
             Ok(PlugInfo {
-                alias: format!("plug {}", self.1),
+                alias: format!("plug {}", self.slot()),
                 model: "fake".into(),
-                mac: [MAC_A, MAC_B][self.1].parse()?,
-                on: self.0.on.lock().unwrap()[self.1],
+                mac: [MAC_A, MAC_B, MAC_C][self.1].parse()?,
+                // A whole strip is on when any outlet is, as Kasa's reading has it.
+                on: outlets.iter().any(|o: &Outlet| o.on)
+                    || on.get(&self.slot()).copied().unwrap_or(false),
                 on_for: None,
                 firmware: String::new(),
                 rssi: None,
+                outlet: self.2,
+                outlets,
             })
         }
         async fn set_on(&self, on: bool) -> Result<()> {
@@ -683,8 +755,8 @@ mod tests {
                     });
                 }
             }
-            self.0.on.lock().unwrap()[self.1] = on;
-            self.0.switches.lock().unwrap().push((self.1, on));
+            self.0.on.lock().unwrap().insert(self.slot(), on);
+            self.0.switches.lock().unwrap().push((self.slot(), on));
             Ok(())
         }
         async fn power(&self) -> Result<Option<f64>> {
@@ -704,7 +776,9 @@ mod tests {
 
     fn controller(config: &str) -> (Controller, Arc<Lan>) {
         let lan = Arc::new(Lan::default());
-        *lan.on.lock().unwrap() = [true, true];
+        *lan.on.lock().unwrap() = [(0, true), (1, true), (STRIP + 1, true), (STRIP + 2, true)]
+            .into_iter()
+            .collect();
         let brand: Arc<dyn Brand> = Arc::new(FakeBrand(lan.clone()));
         let c = Controller::new(Config::parse(config).unwrap())
             .with_credential_sources(Vec::new())
@@ -799,6 +873,61 @@ min_off = "30s"
 protected = true
 "#;
 
+    const STRIP_CONFIG: &str = r#"
+[[plugs]]
+name = "strip"
+mac = "00:00:5E:00:53:03"
+
+[[plugs]]
+name = "pi"
+mac = "00:00:5E:00:53:03"
+outlet = 1
+protected = true
+"#;
+
+    #[tokio::test]
+    async fn switches_one_outlet_of_a_strip() {
+        let (c, lan) = controller(STRIP_CONFIG);
+        let mut p = c.connect("strip#2", None).await.unwrap();
+        assert_eq!(p.name, "strip#2");
+        assert_eq!(p.info.id().to_string(), format!("{MAC_C}#2"));
+        p.set(false, SwitchOptions::default()).await.unwrap();
+        assert_eq!(*lan.switches.lock().unwrap(), [(STRIP + 2, false)]);
+
+        // Outlet 1 has its own entry, found by its own name, as strip#1 or by IP, and it is
+        // protected where the strip is not.
+        for key in ["pi", "strip#1", "192.0.2.12#1"] {
+            let mut p = c.connect(key, None).await.unwrap();
+            assert_eq!(p.name, "pi", "{key}");
+            assert!(matches!(
+                p.set(false, SwitchOptions::default()).await,
+                Err(Error::Protected(_))
+            ));
+        }
+        // Holding outlet 2's lock does not hold outlet 1's.
+        let mut pi = c.connect("pi", None).await.unwrap();
+        pi.set(true, SwitchOptions::default()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_whole_strip_is_read_but_not_switched() {
+        let (c, lan) = controller(STRIP_CONFIG);
+        let mut p = c.connect("strip", None).await.unwrap();
+        assert!(p.info.is_strip() && p.info.on);
+        assert_eq!(p.info.outlets.len(), 2);
+        let err = p.set(false, SwitchOptions::default()).await.unwrap_err();
+        assert!(err.to_string().contains("strip#1"), "{err}");
+        assert!(matches!(
+            p.cycle(CycleOptions::default()).await,
+            Err(Error::WholeStrip { outlets: 2, .. })
+        ));
+        assert!(lan.switches.lock().unwrap().is_empty());
+
+        // An outlet number on a plug that is not a strip fails rather than switching the plug.
+        let (c, _) = controller(CONFIG);
+        assert!(c.connect("192.0.2.10#1", None).await.is_err());
+    }
+
     #[tokio::test]
     async fn finds_a_plug_by_mac_without_a_host() {
         let (c, _) = controller(CONFIG);
@@ -891,7 +1020,7 @@ protected = true
         assert_eq!(*lan.switches.lock().unwrap(), vec![(0, false), (0, true)]);
 
         // Back on, so the record is gone and nothing waits.
-        assert_eq!(OffLog::new(&path).off_for(p.info.mac), None);
+        assert_eq!(OffLog::new(&path).off_for(p.info.id()), None);
         let _ = std::fs::remove_file(path);
     }
 
