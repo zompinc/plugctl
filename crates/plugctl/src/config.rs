@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::{Error, Mac, Result, Route};
+use crate::{Error, Mac, PlugId, Result, Route, split_outlet};
 
 /// The plugs and routes this machine knows about, read from a TOML file.
 ///
@@ -18,7 +18,15 @@ use crate::{Error, Mac, Result, Route};
 /// mac = "00:00:5E:00:53:01"
 /// route = "iot"
 /// min_off = "8s"
+///
+/// [[plugs]]
+/// name = "dongle"
+/// mac = "00:00:5E:00:53:02"
+/// outlet = 2
 /// ```
+///
+/// A power strip can have an entry of its own, which gives its outlets as `NAME#N`, and an entry
+/// per outlet, whose rules then apply to that outlet instead.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -52,6 +60,8 @@ pub struct PlugConfig {
     pub name: String,
     /// Its MAC address, which is what identifies it.
     pub mac: Mac,
+    /// The outlet, counting from 1, when this is one outlet of a power strip.
+    pub outlet: Option<u8>,
     /// The protocol family; `kasa` when omitted.
     #[serde(default = "default_brand")]
     pub brand: String,
@@ -65,6 +75,17 @@ pub struct PlugConfig {
     /// Refuse `off` and `cycle` unless the caller explicitly overrides it.
     #[serde(default)]
     pub protected: bool,
+}
+
+impl PlugConfig {
+    /// The device and outlet this entry is for.
+    #[must_use]
+    pub fn id(&self) -> PlugId {
+        PlugId {
+            mac: self.mac,
+            outlet: self.outlet,
+        }
+    }
 }
 
 fn default_brand() -> String {
@@ -115,12 +136,26 @@ impl Config {
 
     fn validate(&self) -> std::result::Result<(), String> {
         for (i, p) in self.plugs.iter().enumerate() {
+            if p.name.contains('#') {
+                return Err(format!(
+                    "plug name {:?} has a '#', which marks an outlet",
+                    p.name
+                ));
+            }
+            if p.outlet == Some(0) {
+                return Err(format!("plug {}: outlets count from 1", p.name));
+            }
             for q in &self.plugs[i + 1..] {
                 if p.name.eq_ignore_ascii_case(&q.name) {
                     return Err(format!("two plugs are named {:?}", p.name));
                 }
-                if p.mac == q.mac {
-                    return Err(format!("{} and {} have the same MAC", p.name, q.name));
+                if p.id() == q.id() {
+                    let what = if p.outlet.is_some() {
+                        "MAC and outlet"
+                    } else {
+                        "MAC"
+                    };
+                    return Err(format!("{} and {} have the same {what}", p.name, q.name));
                 }
             }
             if let Some(r) = &p.route
@@ -132,19 +167,55 @@ impl Config {
         Ok(())
     }
 
-    /// The plug with this name (case-insensitive) or MAC.
+    /// The entry for `key`, and the plug it means. `key` is a name (case-insensitive) or a MAC,
+    /// with `#N` after it for outlet N of a power strip. The entry is the outlet's own when it
+    /// has one, else the strip's.
     #[must_use]
-    pub fn find(&self, key: &str) -> Option<&PlugConfig> {
-        let mac = key.parse::<Mac>().ok();
-        self.plugs
+    pub fn find(&self, key: &str) -> Option<(&PlugConfig, PlugId)> {
+        let (base, outlet) = split_outlet(key);
+        if let Some(p) = self
+            .plugs
             .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(key) || Some(p.mac) == mac)
+            .find(|p| p.name.eq_ignore_ascii_case(base))
+        {
+            if p.outlet.is_some() && outlet.is_some() {
+                // `dongle#2`, where dongle is already an outlet.
+                return None;
+            }
+            let id = PlugId {
+                mac: p.mac,
+                outlet: p.outlet.or(outlet),
+            };
+            return Some((self.entry(id).unwrap_or(p), id));
+        }
+        let id = PlugId {
+            mac: base.parse().ok()?,
+            outlet,
+        };
+        self.entry(id).map(|p| (p, id))
     }
 
-    /// The plug with this MAC.
+    /// The entry whose rules apply to `id`: its own, or for a strip outlet without one, the
+    /// strip's.
     #[must_use]
-    pub fn by_mac(&self, mac: Mac) -> Option<&PlugConfig> {
-        self.plugs.iter().find(|p| p.mac == mac)
+    pub fn entry(&self, id: PlugId) -> Option<&PlugConfig> {
+        let own = self.plugs.iter().find(|p| p.id() == id);
+        own.or_else(|| {
+            id.outlet?;
+            self.plugs
+                .iter()
+                .find(|p| p.mac == id.mac && p.outlet.is_none())
+        })
+    }
+
+    /// What to call `id`, found through `entry`: the entry's name, with `#N` when the entry is
+    /// the whole strip's.
+    #[must_use]
+    pub fn name_for(entry: &PlugConfig, id: PlugId) -> String {
+        match id.outlet {
+            Some(n) if entry.outlet.is_none() => format!("{}#{n}", entry.name),
+            _ => entry.name.clone(),
+        }
     }
 
     /// The route a plug uses.
@@ -207,7 +278,8 @@ protected = true
     #[test]
     fn parses_the_example() {
         let c = Config::parse(EXAMPLE).unwrap();
-        let bench = c.find("BENCH").unwrap();
+        let (bench, id) = c.find("BENCH").unwrap();
+        assert_eq!(id.outlet, None);
         assert_eq!(bench.brand, "kasa");
         assert_eq!(bench.min_off, Duration::from_secs(8));
         assert!(!bench.protected);
@@ -219,7 +291,7 @@ protected = true
             }
         );
 
-        let printer = c.find("00:00:5E:00:53:02").unwrap();
+        let (printer, _) = c.find("00:00:5E:00:53:02").unwrap();
         assert_eq!(printer.name, "printer");
         assert!(printer.protected);
         assert_eq!(c.route_for(printer).unwrap(), Route::Direct);
@@ -237,5 +309,48 @@ protected = true
         );
         let typo = "[[plugs]]\nname='a'\nmac='00:00:5E:00:53:01'\nprotect=true\n";
         assert!(Config::parse(typo).is_err());
+        let same = "[[plugs]]\nname='a'\nmac='00:00:5E:00:53:01'\noutlet=1\n[[plugs]]\nname='b'\nmac='00:00:5E:00:53:01'\noutlet=1\n";
+        assert!(Config::parse(same).unwrap_err().contains("MAC and outlet"));
+        let zero = "[[plugs]]\nname='a'\nmac='00:00:5E:00:53:01'\noutlet=0\n";
+        assert!(Config::parse(zero).unwrap_err().contains("count from 1"));
+        let hash = "[[plugs]]\nname='a#1'\nmac='00:00:5E:00:53:01'\n";
+        assert!(Config::parse(hash).unwrap_err().contains("'#'"));
+    }
+
+    const STRIP: &str = r#"
+[[plugs]]
+name = "strip"
+mac = "00:00:5E:00:53:03"
+protected = true
+
+[[plugs]]
+name = "pi"
+mac = "00:00:5E:00:53:03"
+outlet = 1
+min_off = "8s"
+"#;
+
+    #[test]
+    fn finds_strip_outlets() {
+        let c = Config::parse(STRIP).unwrap();
+        let name = |key: &str| {
+            c.find(key)
+                .map(|(p, id)| (Config::name_for(p, id), id.to_string()))
+        };
+        let mac = "00:00:5E:00:53:03";
+        // An outlet with an entry of its own, by its name, as strip#1, or by MAC.
+        assert_eq!(name("pi"), Some(("pi".into(), format!("{mac}#1"))));
+        assert_eq!(name("strip#1"), Some(("pi".into(), format!("{mac}#1"))));
+        assert_eq!(
+            name(&format!("{mac}#1")),
+            Some(("pi".into(), format!("{mac}#1")))
+        );
+        // One without takes the strip's entry, and its rules.
+        let (p, id) = c.find("strip#2").unwrap();
+        assert!(p.protected);
+        assert_eq!(Config::name_for(p, id), "strip#2");
+        assert_eq!(name(mac), Some(("strip".into(), mac.into())));
+        // An outlet has no outlets of its own.
+        assert!(c.find("pi#2").is_none());
     }
 }

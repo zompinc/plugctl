@@ -21,3 +21,17 @@ mac = "00:00:5E:00:53:02"
 route = "iot"
 min_off = "30s"
 protected = true              # off and cycle refuse without --allow-protected
+
+# A power strip: its outlets are strip#1, strip#2 and so on, with these rules.
+[[plugs]]
+name = "strip"
+mac = "00:00:5E:00:53:03"
+route = "iot"
+
+# One outlet with a name and rules of its own: plugctl cycle pi.
+[[plugs]]
+name = "pi"
+mac = "00:00:5E:00:53:03"     # the strip's MAC
+outlet = 1                    # counting from 1, as the Kasa app does
+route = "iot"
+min_off = "8s"
